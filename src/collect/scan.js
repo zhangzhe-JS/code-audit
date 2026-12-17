@@ -273,7 +273,7 @@ function scanSnapshot({ root, snap, project, config, knip, pluginNames, run }) {
     globEdges
   )
   // 没合并的分支：分支自己改过的文件里 import 了候选，或者改了候选本身
-  const branchScan = findBranchRefs({ root, rev: snap.commit, targets, extensions: config.extensions, aliases: config.aliases, branches: config.branches })
+  const branchScan = findBranchRefs({ root, rev: snap.commit, targets, extensions: config.extensions, aliases: config.aliases, testEntries: config.testEntries, branches: config.branches })
   // 盲区兜底（见 rules/blind-spots.js）：只看在用的文件（不是候选、不是测试）
   const live = contents.filter((c) => !candidateSet.has(c.path) && !testFiles.has(c.path))
   const declaredComponents = new Set(globals.components.values())

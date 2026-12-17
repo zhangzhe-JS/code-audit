@@ -7,6 +7,7 @@
  */
 import { createContext, traceDefinition } from '../api/history.js'
 import { EXPORTS_SCHEMA_VERSION, EXPORT_STATUSES, EXPORT_SUGGESTIONS } from './scan.js'
+import { assessExport } from '../core/evidence-grade.js'
 
 const TRACED = new Set(['dead', 'dead-only-ref', 'internal', 'test-only'])
 
@@ -80,9 +81,10 @@ export function exportsCsv(r) {
     const formulaSafe = /^[=+\-@]/.test(s) ? `'${s}` : s
     return /[",\n\r]/.test(formulaSafe) ? `"${formulaSafe.replace(/"/g, '""')}"` : formulaSafe
   }
-  const lines = [['状态', '建议', '文件', '行', '导出名', '依据', '失去引用 / 定义提交', '处理意见'].map(esc).join(',')]
+  const lines = [['状态', '证据等级', '缺口/阻断', '建议', '文件', '行', '导出名', '依据', '失去引用 / 定义提交', '处理意见'].map(esc).join(',')]
   for (const c of sorted(r.items)) {
-    lines.push([STATUS_TEXT[c.status], EXPORT_SUGGESTIONS[c.status], c.file, c.line ?? '', c.name, c.evidence.map((e) => e.detail).join('；'), historyText(c), ''].map(esc).join(','))
+    const assessment = assessExport(c)
+    lines.push([STATUS_TEXT[c.status], assessment.grade, assessment.blockers.join('；'), EXPORT_SUGGESTIONS[c.status], c.file, c.line ?? '', c.name, c.evidence.map((e) => e.detail).join('；'), historyText(c), ''].map(esc).join(','))
   }
   return `﻿${lines.join('\r\n')}\r\n`
 }
@@ -101,8 +103,11 @@ export function exportsMarkdown(r, { now = new Date() } = {}) {
     const list = sorted(r.items.filter((c) => c.status === s))
     if (list.length === 0) continue
     out.push(`## ${STATUS_TEXT[s]}（${list.length}）`, '', `建议：${EXPORT_SUGGESTIONS[s]}`, '')
-    out.push('| 文件 | 导出名 | 依据 | 失去引用 / 定义提交 |', '| --- | --- | --- | --- |')
-    for (const c of list) out.push(`| ${codeCell(`${c.file}${c.line ? `:${c.line}` : ''}`)} | ${codeCell(c.name)} | ${cell(c.evidence.map((e) => e.detail).join('；'))} | ${cell(historyText(c))} |`)
+    out.push('| 文件 | 导出名 | 证据等级 | 缺口/阻断 | 依据 | 失去引用 / 定义提交 |', '| --- | --- | --- | --- | --- | --- |')
+    for (const c of list) {
+      const assessment = assessExport(c)
+      out.push(`| ${codeCell(`${c.file}${c.line ? `:${c.line}` : ''}`)} | ${codeCell(c.name)} | ${assessment.grade} | ${cell(assessment.blockers.join('；'))} | ${cell(c.evidence.map((e) => e.detail).join('；'))} | ${cell(historyText(c))} |`)
+    }
     out.push('')
   }
   return `${out.join('\n')}\n`

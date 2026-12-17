@@ -53,7 +53,9 @@ test('清单部分就是隔离清单表格', () => {
 
 test('详情：证据、引用、历史、验证、备注都列出', () => {
   const md = renderReport(full())
-  assert.match(md, /### `file:src\/utils\/check\.js`\n\n- 状态：dormant（注释停用）\n- 证据：\n  - \[commented-import\] main\.js 里的 import 被注释\n- 引用：\n  - `src\/main\.js:12`（comment）\n- 历史：未查询\n- 验证：未验证/)
+  assert.match(md, /### `file:src\/utils\/check\.js`\n\n- 状态：dormant（注释停用）\n- 证据等级：D（保留并排查）\n  - 缺口\/阻断：存在无法静态确认的引用或删除验证冲突\n- 证据：\n  - \[commented-import\] main\.js 里的 import 被注释\n- 引用：\n  - `src\/main\.js:12`（comment）\n- 历史：未查询\n- 验证：未验证/)
+  assert.match(md, /### `file:src\/utils\/math\.js`[\s\S]*?- 证据等级：A（文件删除候选）/)
+  assert.match(md, /验证结果未记录实际执行的步骤/)
   assert.match(md, /  - 2025-06-01 33333333 bob：去掉引用 `src\/views\/Old\.vue`\n  - 失去引用：2025-06-01 33333333 bob「chore: 移除旧页面」/)
   assert.match(md, /- 验证：删除后与基线一致（提交 `11111111`）\n  - 构建：通过，新增警告 0 条\n  - 测试：新增失败 0 个/)
   assert.match(md, /- ⚠️ 依赖的计算库已从 package\.json 移除/)

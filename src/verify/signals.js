@@ -25,6 +25,7 @@
  * @property {boolean} passed      构建、测试都没有比基线变差（新增警告不算变差，只列出来给人看）
  * @property {{ok: boolean, newWarnings: string[]}} build
  * @property {{newFailures: string[]}} test
+ * @property {import('../core/schema.js').Verify['steps']} steps 实际参与对比的步骤
  * @property {string[]} problems  变差的地方，给人看
  * @property {string[]} newLines  比基线多出来的输出行：用来找是哪个文件引起的
  */
@@ -40,11 +41,12 @@ export function compare(baseline, current, workDir) {
   const dirs = typeof workDir === 'object' && !Array.isArray(workDir) ? workDir : { baseline: workDir, current: workDir }
   const problems = []
   const newLines = []
-  const result = { passed: true, build: { ok: true, newWarnings: [] }, test: { newFailures: [] }, problems, newLines }
+  const result = { passed: true, build: { ok: true, newWarnings: [] }, test: { newFailures: [] }, steps: {}, problems, newLines }
 
   for (const step of Object.keys(current)) {
     const before = baseline[step]
     const after = current[step]
+    result.steps[step] = { baselineOk: before.ok, currentOk: after.ok }
     const beforeLines = new Set([...lines(before.output, dirs.baseline), ...lines(before.signals ?? '', dirs.baseline)])
     const added = unique([...lines(after.output, dirs.current), ...lines(after.signals ?? '', dirs.current)]).filter((l) => !beforeLines.has(l))
     newLines.push(...added)

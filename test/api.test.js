@@ -313,10 +313,12 @@ test('buildApiReport：特殊项目名不能丢失在用状态或定义', () => 
   }
 })
 
-test('buildApiReport：跨项目合并；在用 > SDK 保留 > 高风险 > 需审核 > 可删；CSV 带 BOM、转义', () => {
+const completeCoverage = { suspects: [], dynamic: [], wrappers: [], unknownMethod: [], parseErrors: [] }
+
+test('buildApiReport：跨项目合并结论，输出前端停用候选和生产日志阻断，CSV 带 BOM、转义', () => {
   const commit = { hash: 'a'.repeat(40), date: '2026-01-02', author: 'bob', subject: 'remove "x", y' }
   const ep = (key, status, extra = {}) => ({ key, method: key.split(' ')[0], path: key.split(' ')[1], status, evidence: [{ rule: 'r', detail: 'd' }], definitions: [{ file: 'src/a.js', line: 1, fn: 'f' }], callers: [], ...extra })
-  const r1 = { kind: 'api', version: 1, project: { name: 'p1', rev: 'b'.repeat(40) }, rules: { version: 1 }, historyTraced: true, coverage: {}, endpoints: [
+  const r1 = { kind: 'api', version: 1, project: { name: 'p1', rev: 'b'.repeat(40) }, rules: { version: 1 }, historyTraced: true, coverage: completeCoverage, endpoints: [
     ep('GET /used', 'dead', { history: { type: 'lost', commit, from: 'src/x.vue' } }),
     ep('GET /a', 'dead', { history: { type: 'lost', commit, from: 'src/x.vue' } }),
     ep('GET /weak', 'dead', { history: { type: 'lost', commit, from: 'src/x.vue', weak: true } }),
@@ -324,7 +326,7 @@ test('buildApiReport：跨项目合并；在用 > SDK 保留 > 高风险 > 需�
     ep('POST /sys/x', 'sdk', { sdk: { package: '@x/sdk' }, definitions: [] }),
     ep('GET /branch', 'pending')
   ] }
-  const r2 = { kind: 'api', version: 1, project: { name: 'p2', rev: 'c'.repeat(40) }, rules: { version: 2 }, historyTraced: false, coverage: {}, endpoints: [
+  const r2 = { kind: 'api', version: 1, project: { name: 'p2', rev: 'c'.repeat(40) }, rules: { version: 2 }, historyTraced: false, coverage: completeCoverage, endpoints: [
     ep('GET /used', 'live', { callers: [{ from: 'src/page.vue' }] }),
     ep('GET /p2only', 'dead')
   ] }
@@ -336,17 +338,19 @@ test('buildApiReport：跨项目合并；在用 > SDK 保留 > 高风险 > 需�
     'GET /branch': 'C 高风险',
     'GET /weak': 'B 需审核',
     'GET /p2only': 'B 需审核',
-    'GET /a': 'A 可删',
-    'GET /never': 'A 可删'
+    'GET /a': 'A 前端停用候选',
+    'GET /never': 'A 前端停用候选'
   })
   assert.match(report.rows.find((r) => r.key === 'GET /p2only').reasons.join(), /没有查历史/)
   assert.deepEqual(report.rows.find((r) => r.key === 'GET /used').callers, ['p2:src/page.vue'])
-  const withGap = buildApiReport([finalize({ ...r1, coverage: { suspects: [{}] } })])
+  const withGap = buildApiReport([finalize({ ...r1, coverage: { ...completeCoverage, suspects: [{}] } })])
   assert.equal(withGap.rows.find((r) => r.key === 'GET /a').verdict, 'B 需审核', '覆盖报告有没补的规则时降为需审核')
   const csv = toCsv(report)
-  assert.ok(csv.startsWith('﻿结论,方法,路径,p1,p2,'))
+  assert.ok(csv.startsWith('﻿结论,证据等级,缺口/阻断,方法,路径,p1,p2,'))
   assert.ok(csv.includes('"""x"", y') || csv.includes('remove ""x"", y'))
-  assert.match(toMarkdown(report), /\| A 可删 \| 2 \|/)
+  assert.match(csv, /A 前端停用候选,A,后端下线待确认：缺少覆盖完整业务周期的生产访问日志/)
+  assert.match(toMarkdown(report), /\| A 前端停用候选 \| 2 \|/)
+  assert.match(toMarkdown(report), /后端下线待确认：缺少覆盖完整业务周期的生产访问日志/)
   assert.throws(() => buildApiReport([finalize(r1), finalize(r1)]), /项目重复/)
 })
 
@@ -552,14 +556,25 @@ test('traceDefinition：同一个文件里删掉的调用算失去引用；只�
   }
 })
 
-test('buildApiReport：报告里任何一个项目还有没补的规则，其他项目定义的接口也不能判可删', () => {
+test('buildApiReport：任何项目覆盖数据缺失或有缺口，其他项目定义的候选也降为 B', () => {
   const commit = { hash: 'a'.repeat(40), date: '2026-01-02', author: 'bob', subject: 's' }
-  const base = (name, endpoints, coverage = {}) => finalize({ kind: 'api', version: 1, project: { name, rev: 'b'.repeat(40) }, rules: { version: 1 }, historyTraced: true, coverage, endpoints: structuredClone(endpoints) })
+  const base = (name, endpoints, coverage = completeCoverage) => finalize({ kind: 'api', version: 1, project: { name, rev: 'b'.repeat(40) }, rules: { version: 1 }, historyTraced: true, coverage, endpoints: structuredClone(endpoints) })
   const ep = { key: 'GET /a', method: 'GET', path: '/a', status: 'dead', evidence: [{ detail: 'd' }], definitions: [{ file: 'a.js', line: 1, fn: 'f' }], callers: [], history: { type: 'lost', commit, from: 'x.vue' } }
-  assert.equal(buildApiReport([base('p1', [ep]), base('p2', [])]).rows[0].verdict, 'A 可删')
-  const r = buildApiReport([base('p1', [ep]), base('p2', [], { dynamic: [{}] })])
+  assert.equal(buildApiReport([base('p1', [ep]), base('p2', [])]).rows[0].verdict, 'A 前端停用候选')
+  const r = buildApiReport([base('p1', [ep]), base('p2', [], { ...completeCoverage, dynamic: [{}] })])
   assert.equal(r.rows[0].verdict, 'B 需审核')
   assert.match(r.rows[0].reasons.join(), /p2：覆盖报告还有 1 处没补的规则/)
+  assert.match(r.rows[0].assessment.dimensions.coverage.reasons.join(), /p2：覆盖报告还有 1 处/)
+
+  const { parseErrors, ...partialCoverage } = completeCoverage
+  for (const coverage of [undefined, partialCoverage]) {
+    const missing = buildApiReport([base('p1', [ep]), { ...base('p2', []), coverage }])
+    assert.equal(missing.projects[1].gaps, null)
+    assert.equal(missing.rows[0].verdict, 'B 需审核')
+    assert.equal(missing.rows[0].assessment.grade, 'B')
+    assert.match(missing.rows[0].assessment.blockers.join(), /p2：覆盖数据不完整，缺少 .*parseErrors/)
+    assert.match(toMarkdown(missing), /覆盖数据不完整，缺少 .*parseErrors/)
+  }
 })
 
 test('summarizeHistory：每个定义都确认从没被调用才算 never；有没查到的（上限、调用方还被死代码引用）不算', () => {
@@ -700,12 +715,12 @@ test('接口历史汇总到报告：任何定义缺少证据或只有弱证据�
     [{ state: 'dead' }, 'B 需审核'],
     [{ state: 'dead', history: { lostRef: null, introduced: null, unresolved: '达到查询上限' } }, 'B 需审核'],
     [{ state: 'dead', history: { lostRef: { commit: commit('2024-01-01'), from: 'src/old.js', weak: true } } }, 'B 需审核'],
-    [{ state: 'dead', history: { lostRef: null, introduced: commit('2024-01-01') } }, 'A 可删']
+    [{ state: 'dead', history: { lostRef: null, introduced: commit('2024-01-01') } }, 'A 前端停用候选']
   ]
   for (const [other, expected] of cases) {
     const definitions = [strong, other].map((d, i) => ({ file: `src/api${i}.js`, line: 1, fn: 'load', ...d }))
     const history = summarizeHistory(definitions)
-    const result = finalize({ kind: 'api', version: 1, project: { name: 'p', rev: 'x' }, rules: { version: 1 }, historyTraced: true, coverage: {}, endpoints: [
+    const result = finalize({ kind: 'api', version: 1, project: { name: 'p', rev: 'x' }, rules: { version: 1 }, historyTraced: true, coverage: completeCoverage, endpoints: [
       { key: 'GET /a', method: 'GET', path: '/a', status: 'dead', evidence: [{ detail: 'd' }], definitions, callers: [], history }
     ] })
     assert.equal(buildApiReport([result]).rows[0].verdict, expected)

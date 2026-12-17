@@ -199,7 +199,7 @@ export function scanExports({ root, project, config = DEFAULT_CONFIG, rev = 'HEA
   }
 
   // 没合并的分支：分支改过的文件 import 了这个名字
-  const branches = findBranchRefs({ root, rev: commit, targets, extensions: config.extensions, aliases: config.aliases, branches: config.branches })
+  const branches = findBranchRefs({ root, rev: commit, targets, extensions: config.extensions, aliases: config.aliases, testEntries: config.testEntries, branches: config.branches })
   const isTest = (path) => testRes.some((re) => re.test(path))
   const testRes = config.testEntries.map(globToRegExp)
   const branchContent = (branch, path) => {

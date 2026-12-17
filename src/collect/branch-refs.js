@@ -28,6 +28,7 @@ import { findGlobImports, globToRegExp as globImportToRegExp } from './glob-impo
 /**
  * @typedef {object} BranchScan
  * @property {Map<string, BranchRef[]>} refs  候选 → 别的分支里的引用
+ * @property {{branch: string, date: string, path: string, content: string}[]} files 分支改动源码，供接口/导出做定义级核对
  * @property {{name: string, date: string}[]} checked  查过的分支
  * @property {{name: string, reason: string}[]} skipped  没查的分支和原因
  * @property {{count: number, lastFetchDays: number|null}} remotes  远程跟踪分支有几个、上次 fetch 是几天前（null = 没 fetch 过）
@@ -40,18 +41,22 @@ import { findGlobImports, globToRegExp as globImportToRegExp } from './glob-impo
  * @param {string[]} opts.targets  候选文件
  * @param {string[]} opts.extensions  源码扩展名
  * @param {Record<string, string>} [opts.aliases]
+ * @param {string[]} [opts.testEntries] 测试入口；其引用不代表业务使用
  * @param {{ignore: string[], maxAgeDays: number|null}} opts.branches  配置
  * @returns {BranchScan}
  */
-export function findBranchRefs({ root, rev, targets, extensions, aliases = {}, branches }) {
+export function findBranchRefs({ root, rev, targets, extensions, aliases = {}, testEntries = [], branches }) {
   const refs = new Map()
   const checked = []
   const skipped = []
   const remotes = lastFetch(root)
-  if (targets.length === 0) return { refs, checked, skipped, remotes }
+  const filesOut = []
+  if (targets.length === 0) return { refs, checked, skipped, remotes, files: filesOut }
 
   const revTime = Number(git(root, ['log', '-1', '--format=%ct', rev]))
   const ignore = branches.ignore.map(globToRegExp)
+  const tests = testEntries.map(globImportToRegExp)
+  const isTest = (path) => tests.some((re) => re.test(path))
 
   // 没合并进当前提交的分支；同一个提交的多个名字（本地和 origin/ 同名分支）合成一个
   const out = git(root, [
@@ -98,7 +103,7 @@ export function findBranchRefs({ root, rev, targets, extensions, aliases = {}, b
         .map((x) => x.replace(/^\n+/, ''))
         .filter(Boolean)
     )
-    for (let i = 0; i + 1 < parts.length; i += 2) if (own.has(parts[i + 1])) changed.push({ status: parts[i], path: parts[i + 1] })
+    for (let i = 0; i + 1 < parts.length; i += 2) if (own.has(parts[i + 1]) && !isTest(parts[i + 1])) changed.push({ status: parts[i], path: parts[i + 1] })
 
     for (const { status, path } of changed) {
       if (status === 'M' && targetSet.has(path)) add(path, { branch, date, kind: 'modified' })
@@ -106,6 +111,7 @@ export function findBranchRefs({ root, rev, targets, extensions, aliases = {}, b
     const files = changed
       .filter((c) => c.status !== 'D' && extensions.some((e) => c.path.endsWith(e)))
       .map((c) => ({ path: c.path, content: git(root, ['show', `${hash}:${c.path}`], { raw: true }) }))
+    for (const f of files) filesOut.push({ branch, date, path: f.path, content: f.content })
     for (const [target, list] of findImportRefs({ files, targets, aliases })) {
       for (const r of list) add(target, { branch, date, kind: 'import', from: r.from, line: r.line })
     }
@@ -117,7 +123,7 @@ export function findBranchRefs({ root, rev, targets, extensions, aliases = {}, b
       for (const target of targets) if (re.test(target)) add(target, { branch, date, kind: 'import', from: glob.from, line: glob.line })
     }
   }
-  return { refs, checked, skipped, remotes }
+  return { refs, checked, skipped, remotes, files: filesOut }
 }
 
 /**

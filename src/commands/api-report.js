@@ -1,5 +1,5 @@
 /**
- * api-report 子命令：合并多个项目的 api 结果，按接口给出结论和风险分级（A 可删 / B 需审核 / C 保留或高风险）
+ * api-report 子命令：合并多个项目的 api 结果，按接口给出结论和风险分级
  *
  * 用法：
  *   code-audit api-report --in a.json --in b.json --out <目录>
@@ -14,7 +14,7 @@ import { buildApiReport, toCsv, toMarkdown, VERDICTS } from '../api/report.js'
 const USAGE = `用法：code-audit api-report --in <api.json> [--in <api.json> ...] --out <目录>
 
 合并多个项目的 code-audit api 结果，按接口给出结论：
-  在用 / C 保留（SDK）/ C 高风险 / B 需审核 / A 可删
+  在用 / C 保留（SDK）/ C 高风险 / B 需审核 / A 前端停用候选
 输出 report.md 和 endpoints.csv（Excel 直接打开）。
 
 选项：

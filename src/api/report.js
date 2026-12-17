@@ -6,14 +6,16 @@
  * - C 保留      SDK 内置的接口：SDK 要保持完整
  * - C 高风险    有项目判为 unknown / external / pending / dormant：看不准、构建配置在用、别的分支在用、注释停用
  * - B 需审核    都没人用，但证据不够硬：历史没查、没查到、只按名字匹配；只有测试在用；所在项目的覆盖报告还有没补的规则
- * - A 可删      都没人用，每处定义都查到了失去引用的提交（或从没被调用过），所在项目的规则已补全
+ * - A 前端停用候选  都没人用，每处定义都有明确历史，所有项目的覆盖数据完整且无缺口
  *
  * A 也只是「前端没人用」：外部系统的调用前端看不到，后端删之前仍要看网关 / 访问日志，并且小批量删
  */
 
 import { API_SCHEMA_VERSION, API_STATUSES } from './scan.js'
+import { API_FRONTEND_CANDIDATE, assessApiRow } from '../core/evidence-grade.js'
 
-export const VERDICTS = ['在用', 'C 保留', 'C 高风险', 'B 需审核', 'A 可删']
+export const VERDICTS = ['在用', 'C 保留', 'C 高风险', 'B 需审核', API_FRONTEND_CANDIDATE]
+const COVERAGE_SECTIONS = ['suspects', 'dynamic', 'wrappers', 'unknownMethod', 'parseErrors']
 const RISKY = ['unknown', 'external', 'pending', 'dormant']
 const DEAD = ['dead', 'dead-only-ref']
 
@@ -102,7 +104,15 @@ export function buildApiReport(results, names = []) {
   if (problems.length > 0) throw new Error(`输入的结果格式不对，没有生成报告：\n${problems.join('\n')}`)
   const projects = results.map((r) => r.project.name)
   if (new Set(projects).size !== projects.length) throw new Error(`项目重复：${projects.join('、')}`)
-  const gaps = new Map(results.map((r) => [r.project.name, coverageGaps(r)]))
+  const coverageIssues = []
+  const projectRows = results.map((r) => {
+    const missing = COVERAGE_SECTIONS.filter((key) => !Array.isArray(r.coverage?.[key]))
+    const knownGaps = COVERAGE_SECTIONS.reduce((n, key) => n + (r.coverage?.[key]?.length ?? 0), 0)
+    const { name, rev } = r.project
+    if (missing.length > 0) coverageIssues.push(`${name}：覆盖数据不完整，缺少 ${missing.join('、')}（请重新运行 api）`)
+    if (knownGaps > 0) coverageIssues.push(`${name}：覆盖报告还有 ${knownGaps} 处没补的规则，可能有没认出的调用`)
+    return { name, rev, rules: r.rules.version, historyTraced: Boolean(r.historyTraced), gaps: missing.length ? null : knownGaps, missing }
+  })
   const merged = new Map()
   for (const r of results) {
     for (const ep of r.endpoints) {
@@ -111,17 +121,12 @@ export function buildApiReport(results, names = []) {
       merged.set(ep.key, m)
     }
   }
-  const rows = [...merged.values()].map((m) => judge(m, gaps))
+  const rows = [...merged.values()].map((m) => judge(m, coverageIssues))
   rows.sort((a, b) => VERDICTS.indexOf(a.verdict) - VERDICTS.indexOf(b.verdict) || a.path.localeCompare(b.path) || a.method.localeCompare(b.method))
-  return { projects: results.map((r) => ({ name: r.project.name, rev: r.project.rev, rules: r.rules.version, historyTraced: Boolean(r.historyTraced), gaps: gaps.get(r.project.name) })), rows }
+  return { projects: projectRows, rows }
 }
 
-function coverageGaps(r) {
-  const c = r.coverage ?? {}
-  return ['suspects', 'dynamic', 'wrappers', 'unknownMethod', 'parseErrors'].reduce((n, k) => n + (c[k]?.length ?? 0), 0)
-}
-
-function judge(m, gaps) {
+function judge(m, coverageIssues) {
   const entries = Object.entries(m.byProject)
   const reasons = []
   let verdict
@@ -150,11 +155,16 @@ function judge(m, gaps) {
       else if (e.history.weak) weak.push(`${p}：失去引用的提交只按名字匹配，没有确认 import 关系`)
     }
     // 没认出的调用可能调的就是它：报告里任何一个项目（不只是定义它的项目）的规则没补全，都不能判可删
-    for (const [p, n] of gaps) if (n > 0) weak.push(`${p}：覆盖报告还有 ${n} 处没补的规则，可能有没认出的调用`)
-    verdict = weak.length > 0 ? 'B 需审核' : 'A 可删'
+    weak.push(...coverageIssues)
+    verdict = weak.length > 0 ? 'B 需审核' : API_FRONTEND_CANDIDATE
     reasons.push(...weak)
-    if (verdict === 'A 可删') reasons.push('每个定义它的项目都没人用，历史有明确证据')
+    if (verdict === API_FRONTEND_CANDIDATE) reasons.push('每个定义它的项目都没人用，历史有明确证据')
   }
+  const assessment = assessApiRow({
+    verdict,
+    entries: entries.map(([, entry]) => entry),
+    coverageIssues
+  })
   return {
     verdict,
     key: m.key,
@@ -166,7 +176,8 @@ function judge(m, gaps) {
     callers: entries.flatMap(([p, e]) => (e.status === 'live' ? e.callers.map((c) => `${p}:${c.from}`) : [])),
     // 在用的项目各自用在哪些菜单；配置了菜单却一个都没找到的记为未归属（null = 那个项目没配置菜单）
     menus: Object.fromEntries(entries.filter(([, e]) => e.status === 'live').map(([p, e]) => [p, e.menus === undefined ? null : e.menus])),
-    history: entries.map(([p, e]) => (DEAD.includes(e.status) && e.history ? { project: p, ...e.history } : null)).filter(Boolean)
+    history: entries.map(([p, e]) => (DEAD.includes(e.status) && e.history ? { project: p, ...e.history } : null)).filter(Boolean),
+    assessment
   }
 }
 
@@ -189,7 +200,7 @@ function historyText(h) {
 /** CSV（UTF-8 带 BOM，Excel 直接打开不乱码） */
 export function toCsv(report) {
   const names = report.projects.map((p) => p.name)
-  const header = ['结论', '方法', '路径', ...names, '使用菜单', '依据', '定义位置', '在用的引用方', '停用 / 定义提交', '后端处理意见']
+  const header = ['结论', '证据等级', '缺口/阻断', '方法', '路径', ...names, '使用菜单', '依据', '定义位置', '在用的引用方', '停用 / 定义提交', '后端处理意见']
   const esc = (v) => {
     const s = String(v ?? '')
     const formulaSafe = /^[=+\-@]/.test(s) ? `'${s}` : s
@@ -199,6 +210,8 @@ export function toCsv(report) {
   for (const r of report.rows) {
     lines.push([
       r.verdict,
+      r.assessment.grade,
+      r.assessment.blockers.join('；'),
       r.method,
       r.path,
       ...names.map((n) => (r.statuses[n] ? STATUS_TEXT[r.statuses[n]] ?? r.statuses[n] : '—')),
@@ -220,31 +233,34 @@ export function toMarkdown(report, { now = new Date() } = {}) {
   out.push('# 接口排查报告', '')
   out.push(`生成时间：${now.toISOString().slice(0, 10)}　工具：code-audit api`, '')
   out.push('| 项目 | 提交 | 规则版本 | 查了历史 | 覆盖报告没补的规则 |', '| --- | --- | --- | --- | --- |')
-  for (const p of report.projects) out.push(`| ${tableCell(p.name)} | ${p.rev.slice(0, 8)} | ${p.rules} | ${p.historyTraced ? '是' : '否'} | ${p.gaps} |`)
+  for (const p of report.projects) {
+    const coverage = p.gaps === null ? `覆盖数据不完整，缺少 ${p.missing.join('、')}` : p.gaps
+    out.push(`| ${tableCell(p.name)} | ${p.rev.slice(0, 8)} | ${p.rules} | ${p.historyTraced ? '是' : '否'} | ${coverage} |`)
+  }
   out.push('', '## 结论汇总', '', '| 结论 | 接口数 | 含义 |', '| --- | --- | --- |')
   const meaning = {
     在用: '有项目在调用，不能删',
     'C 保留': 'SDK 内置的接口，SDK 要保持完整',
     'C 高风险': '看不准、别的分支在用、构建配置在用或注释停用，先不要动',
     'B 需审核': '都没人用，但证据不够硬，人工核对后再定',
-    'A 可删': '前端都没人用，历史有明确证据；后端仍要结合网关日志确认，小批量删'
+    [API_FRONTEND_CANDIDATE]: '已扫描的前端项目未发现调用，历史明确，后端下线仍需生产访问日志'
   }
   for (const v of VERDICTS) out.push(`| ${v} | ${count(v)} | ${meaning[v]} |`)
   out.push('', '> 前端只能看到前端代码里的调用。外部系统、脚本直接调用的接口看不到，后端删除前请结合网关 / 访问日志确认，并按小批量处理。', '')
   const live = report.rows.filter((r) => r.verdict === '在用')
   if (live.length > 0 && live.some((r) => Object.values(r.menus).some((m) => m !== null))) {
     out.push(`## 在用（${live.length}）`, '')
-    out.push(`| 方法 | 路径 | ${names.join(' | ')} | 使用菜单 |`, `| --- | --- | ${names.map(() => '---').join(' | ')} | --- |`)
-    for (const r of live) out.push(`| ${r.method} | ${codeCell(r.path)} | ${report.projects.map((p) => (r.statuses[p.name] ? STATUS_TEXT[r.statuses[p.name]] ?? r.statuses[p.name] : '—')).join(' | ')} | ${cell(menuText(r))} |`)
+    out.push(`| 方法 | 路径 | 证据等级 | 缺口/阻断 | ${names.join(' | ')} | 使用菜单 |`, `| --- | --- | --- | --- | ${names.map(() => '---').join(' | ')} | --- |`)
+    for (const r of live) out.push(`| ${r.method} | ${codeCell(r.path)} | ${r.assessment.grade} | ${cell(r.assessment.blockers.join('；'))} | ${report.projects.map((p) => (r.statuses[p.name] ? STATUS_TEXT[r.statuses[p.name]] ?? r.statuses[p.name] : '—')).join(' | ')} | ${cell(menuText(r))} |`)
     out.push('')
   }
   for (const v of VERDICTS.slice(1)) {
     const rows = report.rows.filter((r) => r.verdict === v)
     if (rows.length === 0) continue
     out.push(`## ${v}（${rows.length}）`, '')
-    out.push(`| 方法 | 路径 | ${names.join(' | ')} | 依据 | 停用 / 定义提交 |`, `| --- | --- | ${names.map(() => '---').join(' | ')} | --- | --- |`)
+    out.push(`| 方法 | 路径 | 证据等级 | 缺口/阻断 | ${names.join(' | ')} | 依据 | 停用 / 定义提交 |`, `| --- | --- | --- | --- | ${names.map(() => '---').join(' | ')} | --- | --- |`)
     for (const r of rows) {
-      out.push(`| ${r.method} | ${codeCell(r.path)} | ${report.projects.map((p) => (r.statuses[p.name] ? STATUS_TEXT[r.statuses[p.name]] ?? r.statuses[p.name] : '—')).join(' | ')} | ${cell(r.reasons.join('；'))} | ${cell(r.history.map((h) => `${h.project}：${historyText(h)}`).join('<br>'))} |`)
+      out.push(`| ${r.method} | ${codeCell(r.path)} | ${r.assessment.grade} | ${cell(r.assessment.blockers.join('；'))} | ${report.projects.map((p) => (r.statuses[p.name] ? STATUS_TEXT[r.statuses[p.name]] ?? r.statuses[p.name] : '—')).join(' | ')} | ${cell(r.reasons.join('；'))} | ${cell(r.history.map((h) => `${h.project}：${historyText(h)}`).join('<br>'))} |`)
     }
     out.push('')
   }

@@ -28,6 +28,7 @@ import { createMenuFinder, vuexModuleResolver } from './menus.js'
 import { WHOLE_STORE } from './stores.js'
 import { findGlobalComponents, findTagUses } from '../collect/global-components.js'
 import { autoNamesOf, findAutoImports, usedAutoExports } from '../collect/auto-imports.js'
+import { findBranchRefs } from '../collect/branch-refs.js'
 
 export const API_SCHEMA_VERSION = 1
 
@@ -232,6 +233,12 @@ export function scanApi({ root, project, config = DEFAULT_CONFIG, rev = 'HEAD', 
   }
 
   // 5. 状态
+  // 文件级 pending 可能只由同文件的部分接口触发。仅对 pending 文件重解析分支改动，按具体接口的变更或调用保留 pending。
+  const pendingTargets = [...unreachable.values()].filter((f) => f.status === 'pending').map((f) => f.file)
+  if (pendingTargets.length > 0) {
+    const branchScan = findBranchRefs({ root, rev: commit, targets: pendingTargets, extensions: config.extensions, aliases: config.aliases, testEntries: config.testEntries, branches: config.branches })
+    refinePendingDefinitions(endpoints, collectBranchEvidence({ branchScan, endpoints, parser, calls, config, byPath }), unreachable)
+  }
   let list = [...endpoints.values()].map((ep) => finishEndpoint(ep, callers))
   list = list.map((ep) => guardDeadEndpoint(ep, list, coverage))
   // 菜单归属：配置了 menus 才算；在用的接口从在用的定义（SDK 接口从引用 SDK 功能的文件）往上找
@@ -262,6 +269,113 @@ export function scanApi({ root, project, config = DEFAULT_CONFIG, rev = 'HEAD', 
     endpoints: list,
     coverage
   }
+}
+
+export function collectBranchEvidence({ branchScan, endpoints, parser, calls, config, byPath = new Map() }) {
+  const branchEvidence = new Map()
+  const branchParsed = new Map()
+  for (const f of branchScan.files) {
+    let bp
+    try {
+      bp = extractFile({ parser, path: f.path, content: f.content, calls, attrs: config.api.attrs ?? [], prefixes: config.api.prefixes ?? [], ignoreCalls: config.api.ignoreCalls ?? [], consts: config.api.consts ?? [] })
+    } catch {
+      bp = null
+    }
+    branchParsed.set(`${f.branch}\0${f.path}`, bp?.errors.length ? null : bp)
+  }
+  // 每条分支引用分别核对；任何一个来源看不清，就不能用其他分支的结果解除 pending。
+  for (const [target, refs] of branchScan.refs) {
+    const evidence = { complete: true, keys: new Set() }
+    const lookup = buildLookup([target])
+    const defs = [...endpoints.values()].flatMap((ep) => ep.definitions.filter((d) => d.file === target).map((d) => ({ ep, d })))
+    for (const r of refs) {
+      const path = r.kind === 'modified' ? target : r.from
+      const bp = branchParsed.get(`${r.branch}\0${path}`)
+      if (!bp) {
+        evidence.complete = false
+        continue
+      }
+      if (r.kind === 'modified') {
+        const exported = new Set([...bp.bindings.values()].flatMap((b) => [...b.exported]))
+        const used = usedBindings(bp, exported)
+        const base = byPath.get(target)
+        if (bp.sites.some((s) => !s.method || !s.path)) evidence.complete = false
+        for (const s of bp.sites) {
+          if (!s.method || !s.path) continue
+          const key = endpointKey(s.method, s.path)
+          if (s.owners.some((o) => used.has(o)) || isModifiedSite(s, bp, base)) evidence.keys.add(key)
+        }
+        // 分支改了原有接口函数的实现（哪怕改动后不再命中旧规则），仍保留该接口 pending
+        if (base) {
+          for (const { ep, d } of defs) {
+            for (const owner of d.fn.split('、')) {
+              if (bp.fingerprints.has(owner) && bp.fingerprints.get(owner) !== base.fingerprints.get(owner)) evidence.keys.add(ep.key)
+            }
+          }
+        }
+        continue
+      }
+      const imports = bp.imports.filter((i) => {
+        const resolved = resolveSpec(i.source, path, config.aliases)
+        return (lookup.get(resolved) ?? []).includes(target)
+      })
+      if (imports.length === 0) {
+        // 动态 import、glob、require 等没有可追的导入名字。
+        evidence.complete = false
+        continue
+      }
+      for (const { ep, d } of defs) {
+        for (const imp of imports) {
+          const spec = imp.specifiers.find((s) => d.fn.split('、').includes(s.imported))
+          if (spec && (bp.importUses.get(spec.local)?.size > 0 || bp.importWhole.has(spec.local))) evidence.keys.add(ep.key)
+          if (imp.specifiers.some((s) => s.imported === '*' || s.imported === 'default')) evidence.complete = false
+        }
+      }
+    }
+    branchEvidence.set(target, evidence)
+  }
+  return branchEvidence
+}
+
+function isModifiedSite(site, bp, base) {
+  if (!base) return true
+  const key = endpointKey(site.method, site.path)
+  const owners = fnName(site.owners)
+  const matches = base.sites.filter((bs) => bs.method && bs.path && endpointKey(bs.method, bs.path) === key && fnName(bs.owners) === owners)
+  if (matches.length === 0) return true
+  return !matches.some((bs) => bs.raw === site.raw && site.owners.every((o) => bp.fingerprints.get(o) === base.fingerprints.get(o)))
+}
+
+function fallbackNonPendingStatus(fileState, def) {
+  if (!fileState) return { state: 'dead', reason: '保护分支的改动文件没有该接口的变更或可达调用' }
+  const rules = new Set((fileState.evidence ?? []).map((e) => e.rule))
+  if (rules.has('comment-ref') || rules.has('commented-tag')) {
+    const detail = fileState.evidence.find((e) => e.rule === 'comment-ref' || e.rule === 'commented-tag')?.detail ?? '存在注释掉的引用'
+    return { state: 'dormant', reason: `保护分支未涉及该接口，恢复当前静态状态 dormant：${detail}` }
+  }
+  if (rules.has('test-only') || rules.has('knip-test-only')) {
+    const detail = fileState.evidence.find((e) => e.rule === 'test-only' || e.rule === 'knip-test-only')?.detail ?? '只有测试引用'
+    return { state: 'test-only', reason: `保护分支未涉及该接口，恢复当前静态状态 test-only：${detail}` }
+  }
+  if ((fileState.refs ?? []).some((r) => r.via === 'static') || (def.deadCallers?.length ?? 0) > 0) {
+    return { state: 'dead-only-ref', reason: '保护分支未涉及该接口，恢复当前静态状态 dead-only-ref：仅被走不到的文件引用' }
+  }
+  return { state: 'dead', reason: '保护分支的改动文件没有该接口的变更或可达调用' }
+}
+
+/** 所有分支来源都完整、且没有具体接口的变更或调用证据时，才解除文件级 pending 并恢复当前静态状态。 */
+export function refinePendingDefinitions(endpoints, branchEvidence, unreachable = new Map()) {
+  for (const ep of endpoints.values()) for (const d of ep.definitions) {
+    if (d.state !== 'pending') continue
+    const evidence = branchEvidence.get(d.file)
+    if (evidence?.complete && !evidence.keys.has(ep.key)) {
+      const next = fallbackNonPendingStatus(unreachable.get(d.file), d)
+      d.state = next.state
+      d.reason = next.reason
+      d.branchGranular = true
+    }
+  }
+  return endpoints
 }
 
 function fnName(owners) {

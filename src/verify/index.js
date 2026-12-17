@@ -18,6 +18,7 @@ import { compare, failures, passedCount } from './signals.js'
 import { locate } from './locate.js'
 import { searchDeletions } from './search.js'
 import { validate } from '../core/schema.js'
+import { inspectEnvironment } from './environment.js'
 
 /** 要验证的状态：静态分析认为能删的 */
 export const DELETABLE = Object.freeze(['dead', 'dead-only-ref'])
@@ -50,6 +51,7 @@ export async function verifyReport({ data, root, config, log = () => {}, maxRoun
 
   let targets = data.items.filter((i) => i.kind === 'file' && DELETABLE.includes(i.status)).map((i) => i.target)
   const result = structuredClone(data)
+  result.verification = { ...(result.verification ?? {}), environment: inspectEnvironment(root, data.project.rev) }
   // 上一次 verify 的结论作废：这次没来得及验证的（轮数用完、被打包器证据拿掉的）不能沿用旧的 passed，否则会进隔离计划
   const pending = new Set(targets)
   for (const item of result.items) if (pending.has(item.target)) item.verify = null
@@ -142,7 +144,7 @@ export async function verifyReport({ data, root, config, log = () => {}, maxRoun
     // 分开删没问题、一起删出了问题：能删的也不敢说能删
     const finalFailed = search.final && !search.final.passed
     const byFile = new Map(result.items.map((i) => [i.target, i]))
-    const stamp = (cmp, passed) => ({ rev: ws.commit, build: { ...cmp.build }, test: { ...cmp.test }, passed })
+    const stamp = (cmp, passed) => ({ rev: ws.commit, build: { ...cmp.build }, test: { ...cmp.test }, steps: cmp.steps, passed })
 
     for (const unit of search.good) {
       for (const f of unit) byFile.get(f).verify = stamp(search.final, !finalFailed)

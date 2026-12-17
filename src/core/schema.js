@@ -174,6 +174,7 @@ export const VIAS = ['static', 'reexport', 'glob', 'dynamic', 'comment', 'config
  * @property {string} rev
  * @property {{ok: boolean, newWarnings: string[]}} build
  * @property {{newFailures: string[]}} test
+ * @property {Partial<Record<'build'|'test', {baselineOk: boolean, currentOk: boolean}>>} [steps] 实际参与基线对比的步骤
  * @property {boolean} passed  删掉以后和基线一致
  */
 
@@ -369,6 +370,14 @@ function validateVerify(v, at, err) {
     err(`${at}.test 应为 { newFailures: string[] }`)
   }
   if (typeof v.passed !== 'boolean') err(`${at}.passed 必须是布尔值`)
+  if (v.steps !== undefined) {
+    if (!isObject(v.steps)) return err(`${at}.steps 必须是对象`)
+    for (const [step, outcome] of Object.entries(v.steps)) {
+      if (!['build', 'test'].includes(step) || !isObject(outcome) || typeof outcome.baselineOk !== 'boolean' || typeof outcome.currentOk !== 'boolean') {
+        err(`${at}.steps.${step} 必须是 build 或 test 的执行结果，包含布尔值 baselineOk 和 currentOk`)
+      }
+    }
+  }
 }
 
 

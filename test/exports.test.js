@@ -108,7 +108,7 @@ test('traceExportsHistory：失去外部引用的提交；从没被引用的记�
     assert.equal(get('gone').history.commit.hash, stop)
     assert.equal(get('never').history.type, 'never')
     assert.deepEqual(validateExportsResult(r), [])
-    assert.ok(exportsCsv(r).startsWith('﻿状态,建议,文件,行,导出名'))
+    assert.ok(exportsCsv(r).startsWith('﻿状态,证据等级,缺口/阻断,建议,文件,行,导出名'))
     assert.match(exportsMarkdown(r), /\| 没人用（dead） \| 2 \|/)
     const broken = structuredClone(r)
     broken.items[0].evidence = []

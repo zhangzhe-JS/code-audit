@@ -9,6 +9,7 @@ import { DEFAULT_CONFIG } from '../core/config.js'
 import { STATUSES, validate } from '../core/schema.js'
 import { formatCommit, shortHash, groupTimeline, oneLine, inlineCode, escapeTableCell } from './format.js'
 import { renderQuarantineTable } from './quarantine-table.js'
+import { assessFile } from '../core/evidence-grade.js'
 
 /**
  * @param {import('../core/schema.js').Report} report
@@ -76,6 +77,9 @@ function renderItem(item, config) {
   const lines = [`### ${inlineCode(item.id)}`, '']
 
   lines.push(`- 状态：${item.status}（${config.statusLabels[item.status]}）`)
+  const assessment = assessFile(item)
+  lines.push(`- 证据等级：${assessment.grade}（${assessment.action}）`)
+  if (assessment.blockers.length) lines.push(`  - 缺口/阻断：${assessment.blockers.join('；')}`)
 
   lines.push('- 证据：')
   for (const ev of item.evidence) {

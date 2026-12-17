@@ -17,6 +17,7 @@ import { git } from '../history/git.js'
 import { createWorkspace } from '../verify/workspace.js'
 import { describe, prepareBaseline } from '../verify/baseline.js'
 import { tail } from '../verify/run-command.js'
+import { inspectEnvironment } from '../verify/environment.js'
 
 const USAGE = `用法：
   code-audit verify --root <仓库> --profile <配置>                          试跑基线
@@ -90,6 +91,9 @@ export async function run(argv) {
     const started = Date.now()
     ws = createWorkspace({ root, rev })
     log(`  提交 ${ws.commit}，${ws.files} 个文件，用时 ${Math.round((Date.now() - started) / 1000)} 秒`)
+    const environment = inspectEnvironment(root, ws.commit)
+    log(`  运行时预检：Node ${environment.actual.node ?? '未知'}（声明匹配：${environment.match.node}），包管理器声明 ${environment.declared.packageManager ?? '未声明'}（匹配：${environment.match.packageManager}）`)
+    log(`  环境证据：CI ${environment.declared.ci.length ? environment.declared.ci.join('、') : '未发现'}；Docker ${environment.declared.docker.length ? environment.declared.docker.join('、') : '未发现'}`)
     if (ws.deps.length === 0) log('  没有找到 node_modules：原项目没装依赖的话，构建多半会失败')
     for (const d of ws.deps) log(`  依赖 ${d.dir || '.'}/node_modules：${d.method === 'clone' ? '克隆（不占额外磁盘）' : '复制'}`)
 
