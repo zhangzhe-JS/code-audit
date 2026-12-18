@@ -200,7 +200,9 @@ function historyText(h) {
 /** CSV（UTF-8 带 BOM，Excel 直接打开不乱码） */
 export function toCsv(report) {
   const names = report.projects.map((p) => p.name)
-  const header = ['结论', '证据等级', '缺口/阻断', '方法', '路径', ...names, '使用菜单', '依据', '定义位置', '在用的引用方', '停用 / 定义提交', '后端处理意见']
+  const hasLogs = Boolean(report.nginxLogs)
+  const logHeaders = hasLogs ? ['日志调用次数', '日志最后调用日期', '日志来源'] : []
+  const header = ['结论', '证据等级', '缺口/阻断', '方法', '路径', ...names, '使用菜单', '依据', '定义位置', '在用的引用方', '停用 / 定义提交', ...logHeaders, '后端处理意见']
   const esc = (v) => {
     const s = String(v ?? '')
     const formulaSafe = /^[=+\-@]/.test(s) ? `'${s}` : s
@@ -208,6 +210,7 @@ export function toCsv(report) {
   }
   const lines = [header.map(esc).join(',')]
   for (const r of report.rows) {
+    const logCols = hasLogs ? [r.nginxLog?.count ?? 0, r.nginxLog?.lastSeen ?? '', (r.nginxLog?.sources ?? []).join('、')] : []
     lines.push([
       r.verdict,
       r.assessment.grade,
@@ -220,6 +223,7 @@ export function toCsv(report) {
       r.definitions.map((d) => `${d.project}:${d.file}:${d.line} ${d.fn}`).join('\n'),
       r.callers.slice(0, 10).join('\n') + (r.callers.length > 10 ? `\n…共 ${r.callers.length} 处` : ''),
       r.history.map((h) => `${h.project}：${historyText(h)}`).join('\n'),
+      ...logCols,
       ''
     ].map(esc).join(','))
   }
@@ -247,20 +251,47 @@ export function toMarkdown(report, { now = new Date() } = {}) {
   }
   for (const v of VERDICTS) out.push(`| ${v} | ${count(v)} | ${meaning[v]} |`)
   out.push('', '> 前端只能看到前端代码里的调用。外部系统、脚本直接调用的接口看不到，后端删除前请结合网关 / 访问日志确认，并按小批量处理。', '')
+  if (report.nginxLogs) {
+    const lg = report.nginxLogs
+    out.push('## Nginx 日志比对概况', '')
+    out.push(`- 日志文件（${lg.files.length} 份）：${lg.files.map((f) => `${codeCell(f.name)}（${f.lines} 行）`).join('、')}`)
+    out.push(`- 覆盖时间：${lg.window.from && lg.window.to ? `${lg.window.from} ～ ${lg.window.to}（约 ${lg.window.days} 天）` : '未解析到时间'}`)
+    out.push(`- 统计：共 ${lg.totalLines} 行（去重 ${lg.dedupedLines} 行），API 请求 ${lg.apiLines} 次（已过滤 404：${lg.ignored404} 次），命中清单接口 **${lg.matchedEndpoints}** 个`)
+    if (lg.caughtNonLive.length > 0) {
+      out.push(`- **⚠️ 警告：有 ${lg.caughtNonLive.length} 个非「在用」候选在日志中被真实调用，请先核查，切勿删除：**`)
+      for (const c of lg.caughtNonLive) out.push(`  - [${c.verdict}] ${codeCell(c.key)}：${c.count} 次（最近 ${c.lastSeen ?? '未知'}，来源 ${c.sources.join('、')}）`)
+    } else {
+      out.push('- 校验结果：所有非「在用」候选（含 A 前端停用候选、B 需审核、C 高风险）在日志覆盖期间均 **0 命中**。')
+    }
+    out.push('')
+  }
+  const logCell = (r) => (r.nginxLog?.count > 0 ? `${r.nginxLog.count} 次（${r.nginxLog.lastSeen ?? ''}）` : '0')
   const live = report.rows.filter((r) => r.verdict === '在用')
   if (live.length > 0 && live.some((r) => Object.values(r.menus).some((m) => m !== null))) {
     out.push(`## 在用（${live.length}）`, '')
-    out.push(`| 方法 | 路径 | 证据等级 | 缺口/阻断 | ${names.join(' | ')} | 使用菜单 |`, `| --- | --- | --- | --- | ${names.map(() => '---').join(' | ')} | --- |`)
-    for (const r of live) out.push(`| ${r.method} | ${codeCell(r.path)} | ${r.assessment.grade} | ${cell(r.assessment.blockers.join('；'))} | ${report.projects.map((p) => (r.statuses[p.name] ? STATUS_TEXT[r.statuses[p.name]] ?? r.statuses[p.name] : '—')).join(' | ')} | ${cell(menuText(r))} |`)
+    if (report.nginxLogs) {
+      out.push(`| 方法 | 路径 | 证据等级 | 缺口/阻断 | ${names.join(' | ')} | 使用菜单 | 日志调用 |`, `| --- | --- | --- | --- | ${names.map(() => '---').join(' | ')} | --- | --- |`)
+      for (const r of live) out.push(`| ${r.method} | ${codeCell(r.path)} | ${r.assessment.grade} | ${cell(r.assessment.blockers.join('；'))} | ${report.projects.map((p) => (r.statuses[p.name] ? STATUS_TEXT[r.statuses[p.name]] ?? r.statuses[p.name] : '—')).join(' | ')} | ${cell(menuText(r))} | ${logCell(r)} |`)
+    } else {
+      out.push(`| 方法 | 路径 | 证据等级 | 缺口/阻断 | ${names.join(' | ')} | 使用菜单 |`, `| --- | --- | --- | --- | ${names.map(() => '---').join(' | ')} | --- |`)
+      for (const r of live) out.push(`| ${r.method} | ${codeCell(r.path)} | ${r.assessment.grade} | ${cell(r.assessment.blockers.join('；'))} | ${report.projects.map((p) => (r.statuses[p.name] ? STATUS_TEXT[r.statuses[p.name]] ?? r.statuses[p.name] : '—')).join(' | ')} | ${cell(menuText(r))} |`)
+    }
     out.push('')
   }
   for (const v of VERDICTS.slice(1)) {
     const rows = report.rows.filter((r) => r.verdict === v)
     if (rows.length === 0) continue
     out.push(`## ${v}（${rows.length}）`, '')
-    out.push(`| 方法 | 路径 | 证据等级 | 缺口/阻断 | ${names.join(' | ')} | 依据 | 停用 / 定义提交 |`, `| --- | --- | --- | --- | ${names.map(() => '---').join(' | ')} | --- | --- |`)
-    for (const r of rows) {
-      out.push(`| ${r.method} | ${codeCell(r.path)} | ${r.assessment.grade} | ${cell(r.assessment.blockers.join('；'))} | ${report.projects.map((p) => (r.statuses[p.name] ? STATUS_TEXT[r.statuses[p.name]] ?? r.statuses[p.name] : '—')).join(' | ')} | ${cell(r.reasons.join('；'))} | ${cell(r.history.map((h) => `${h.project}：${historyText(h)}`).join('<br>'))} |`)
+    if (report.nginxLogs) {
+      out.push(`| 方法 | 路径 | 证据等级 | 缺口/阻断 | ${names.join(' | ')} | 日志调用 | 依据 | 停用 / 定义提交 |`, `| --- | --- | --- | --- | ${names.map(() => '---').join(' | ')} | --- | --- | --- |`)
+      for (const r of rows) {
+        out.push(`| ${r.method} | ${codeCell(r.path)} | ${r.assessment.grade} | ${cell(r.assessment.blockers.join('；'))} | ${report.projects.map((p) => (r.statuses[p.name] ? STATUS_TEXT[r.statuses[p.name]] ?? r.statuses[p.name] : '—')).join(' | ')} | ${logCell(r)} | ${cell(r.reasons.join('；'))} | ${cell(r.history.map((h) => `${h.project}：${historyText(h)}`).join('<br>'))} |`)
+      }
+    } else {
+      out.push(`| 方法 | 路径 | 证据等级 | 缺口/阻断 | ${names.join(' | ')} | 依据 | 停用 / 定义提交 |`, `| --- | --- | --- | --- | ${names.map(() => '---').join(' | ')} | --- | --- |`)
+      for (const r of rows) {
+        out.push(`| ${r.method} | ${codeCell(r.path)} | ${r.assessment.grade} | ${cell(r.assessment.blockers.join('；'))} | ${report.projects.map((p) => (r.statuses[p.name] ? STATUS_TEXT[r.statuses[p.name]] ?? r.statuses[p.name] : '—')).join(' | ')} | ${cell(r.reasons.join('；'))} | ${cell(r.history.map((h) => `${h.project}：${historyText(h)}`).join('<br>'))} |`)
+      }
     }
     out.push('')
   }
