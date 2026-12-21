@@ -118,7 +118,10 @@ async function callTool(name, args, ctx) {
 }
 
 export function resultFiles(dir) {
-  const files = readdirSync(dir).filter((f) => f.endsWith('.json')).sort().map((f) => join(dir, f))
+  const files = readdirSync(dir)
+    .filter((f) => f.endsWith('.json') && !f.startsWith('.') && !f.endsWith('.files.json'))
+    .sort()
+    .map((f) => join(dir, f))
   if (files.length === 0) throw new Error(`结果目录里没有 .json：${dir}（先用 code-audit api / exports 生成）`)
   return files
 }

@@ -9,6 +9,7 @@
  */
 import { resolveCommit } from './git.js'
 import { traceHistory } from './index.js'
+import { createRefsContext } from './refs.js'
 import { DEFAULT_CONFIG } from '../core/config.js'
 import { SCHEMA_VERSION, STATUSES, TAGS, VIAS, validate } from '../core/schema.js'
 import { TOOL } from '../core/tool.js'
@@ -130,9 +131,11 @@ export function validateCandidates(data) {
  * @param {string} [opts.rev]              查到哪个提交为止；不传时用候选清单里的 rev，清单里也没有就用 HEAD
  * @param {Readonly<import('../core/config.js').Config>} [opts.config]
  * @param {Date} [opts.now]                生成时间，测试时可以固定
+ * @param {boolean} [opts.history]         是否查每个候选文件的 git 历史（默认 true；false 时 history 置为 null）
+ * @param {(done: number, total: number, file: string) => void} [opts.progress] 逐文件查询进度回调
  * @returns {import('../core/schema.js').Report}
  */
-export function buildReport({ root, candidates, rev, config = DEFAULT_CONFIG, now = new Date() }) {
+export function buildReport({ root, candidates, rev, config = DEFAULT_CONFIG, now = new Date(), history: traceGitHistory = true, progress }) {
   const listErrors = validateCandidates(candidates)
   if (listErrors.length > 0) throw new Error(`候选清单有误：\n- ${listErrors.join('\n- ')}`)
 
@@ -148,10 +151,15 @@ export function buildReport({ root, candidates, rev, config = DEFAULT_CONFIG, no
 
   const items = []
   const failures = []
-  for (const c of candidates.files) {
+  const total = candidates.files.length
+  // 多个候选文件共享一次全库改名提交与主线提交顺序扫描，避免 N 个文件重复扫 N 遍 git 历史
+  const refsCtx = traceGitHistory && total > 1 ? createRefsContext(root, fullRev) : null
+  candidates.files.forEach((c, idx) => {
     try {
       // 用完整提交号查：整批查询期间仓库有新提交，也不会前后不一致
-      const { history } = traceHistory({ root, file: c.file, pattern: c.pattern, rev: fullRev, config })
+      const history = traceGitHistory
+        ? traceHistory({ root, file: c.file, pattern: c.pattern, rev: fullRev, config, ctx: refsCtx }).history
+        : null
       items.push({
         id: `file:${c.file}`,
         kind: 'file',
@@ -163,10 +171,11 @@ export function buildReport({ root, candidates, rev, config = DEFAULT_CONFIG, no
         verify: null,
         ...(c.notes ? { notes: [...c.notes] } : {})
       })
+      if (traceGitHistory) progress?.(idx + 1, total, c.file)
     } catch (e) {
       failures.push(`${c.file}：${e.message}`)
     }
-  }
+  })
   if (failures.length > 0) {
     throw new Error(`有 ${failures.length} 个文件查询失败，没有生成结果：\n- ${failures.join('\n- ')}`)
   }

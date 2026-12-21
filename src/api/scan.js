@@ -46,21 +46,31 @@ export const API_STATUSES = ['unknown', 'external', 'pending', 'dormant', 'sdk',
  * @param {string} [opts.rev]
  * @param {string} [opts.knipDir]
  * @param {typeof runKnip} [opts.run]
+ * @param {{files: ReturnType<typeof scanFiles>, unusedRuns: Set<string>, lastRun: any}} [opts.sharedScan] 复用同一项目已跑过的文件维度 + knip(exports) 扫描结果
  */
-export function scanApi({ root, project, config = DEFAULT_CONFIG, rev = 'HEAD', knipDir, run = runKnip }) {
+export function scanApi({ root, project, config = DEFAULT_CONFIG, rev = 'HEAD', knipDir, run = runKnip, sharedScan }) {
   if (!config.api) throw new Error('profile 里没有 api 规则：先写清楚请求是怎么发出去的（api.calls），见 profiles/example.js')
   const calls = compileCalls(config.api)
 
   // 1. 文件维度：保留测试入口，让文件扫描能区分 test-only；API 报告仍不把它当业务 live。
-  const unusedRuns = new Set()
-  let lastRun = null
-  const capture = (args) => {
-    const result = run({ ...args, exports: true })
-    lastRun = result
-    for (const file of result.unusedFiles) unusedRuns.add(file)
-    return result
+  let files
+  let unusedRuns
+  let lastRun
+  if (sharedScan) {
+    files = sharedScan.files
+    unusedRuns = sharedScan.unusedRuns
+    lastRun = sharedScan.lastRun
+  } else {
+    unusedRuns = new Set()
+    lastRun = null
+    const capture = (args) => {
+      const result = run({ ...args, exports: true })
+      lastRun = result
+      for (const file of result.unusedFiles) unusedRuns.add(file)
+      return result
+    }
+    files = scanFiles({ root, project, config, rev, knipDir, run: capture })
   }
-  const files = scanFiles({ root, project, config, rev, knipDir, run: capture })
   const commit = files.candidates.rev
   // 走不到的文件：候选保留 scan 的状态（包括 test-only）。scanIgnore 不产生候选，
   // 不能据此断言没人用，保守记 unknown。

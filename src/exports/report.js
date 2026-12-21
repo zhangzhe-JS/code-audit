@@ -25,7 +25,7 @@ export function traceExportsHistory({ root, result, config, progress }) {
   const ctx = createContext({ root, rev, config, names: [...new Set(targets.map((c) => c.name))] })
   targets.forEach((c, i) => {
     const h = traceDefinition({ root, rev, file: c.file, fn: c.name, config, ctx })
-    if (h.lostRef) c.history = { type: 'lost', ...h.lostRef }
+    if (h.lostRef) c.history = { type: 'lost', ...h.lostRef, ...(h.introduced ? { introduced: h.introduced } : {}) }
     else if (h.introduced) c.history = { type: 'never', introduced: h.introduced }
     else c.history = null
     if (h.unresolved) c.historyNote = h.unresolved
@@ -66,12 +66,18 @@ export function validateExportsResult(r) {
 
 const STATUS_TEXT = { unknown: '无法判定', external: '图外在用', pending: '其他分支在用', dormant: '注释停用', 'test-only': '只有测试用', internal: '本文件内在用', 'dead-only-ref': '只被死代码引用', dead: '没人用' }
 
+function introducedText(h) {
+  if (!h?.introduced) return ''
+  return `${h.introduced.date} ${h.introduced.hash.slice(0, 8)} ${h.introduced.author}：${h.introduced.subject}`
+}
+
 function historyText(c) {
   const h = c.history
   if (!h) return c.historyNote ?? ''
-  if (h.type === 'never') return `从没被别的文件引用；定义于 ${h.introduced.date} ${h.introduced.hash.slice(0, 8)} ${h.introduced.author}：${h.introduced.subject}`
+  if (h.type === 'never') return `从没被别的文件引用；定义于 ${introducedText(h)}`
   const k = h.commitFrom ?? h.commit
-  return `${k.date} ${k.hash.slice(0, 8)} ${k.author}：${k.subject}（${h.from} 不再引用）`
+  const lost = `${k.date} ${k.hash.slice(0, 8)} ${k.author}：${k.subject}（${h.from} 不再引用）`
+  return h.introduced ? `${lost}；新增于 ${introducedText(h)}` : lost
 }
 
 /** CSV（UTF-8 带 BOM） */
@@ -81,10 +87,10 @@ export function exportsCsv(r) {
     const formulaSafe = /^[=+\-@]/.test(s) ? `'${s}` : s
     return /[",\n\r]/.test(formulaSafe) ? `"${formulaSafe.replace(/"/g, '""')}"` : formulaSafe
   }
-  const lines = [['状态', '证据等级', '缺口/阻断', '建议', '文件', '行', '导出名', '依据', '失去引用 / 定义提交', '处理意见'].map(esc).join(',')]
+  const lines = [['状态', '证据等级', '缺口/阻断', '建议', '文件', '行', '导出名', '依据', '失去引用 / 定义提交', '新增提交', '处理意见'].map(esc).join(',')]
   for (const c of sorted(r.items)) {
     const assessment = assessExport(c)
-    lines.push([STATUS_TEXT[c.status], assessment.grade, assessment.blockers.join('；'), EXPORT_SUGGESTIONS[c.status], c.file, c.line ?? '', c.name, c.evidence.map((e) => e.detail).join('；'), historyText(c), ''].map(esc).join(','))
+    lines.push([STATUS_TEXT[c.status], assessment.grade, assessment.blockers.join('；'), EXPORT_SUGGESTIONS[c.status], c.file, c.line ?? '', c.name, c.evidence.map((e) => e.detail).join('；'), historyText(c), introducedText(c.history), ''].map(esc).join(','))
   }
   return `﻿${lines.join('\r\n')}\r\n`
 }

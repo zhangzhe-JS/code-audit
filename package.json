@@ -17,7 +17,11 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "audit": "node bin/code-audit.js run --only all",
+    "audit:api": "node bin/code-audit.js run --only api",
+    "audit:files": "node bin/code-audit.js run --only files",
+    "audit:exports": "node bin/code-audit.js run --only exports"
   },
   "keywords": [],
   "author": "",

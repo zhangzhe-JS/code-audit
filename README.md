@@ -68,6 +68,20 @@ export default {
 
 所有命令默认从目标仓库的 git 提交（默认 `HEAD`，可用 `--rev` 指定）读取代码；输出路径不能位于被分析仓库内，也不会覆盖已有文件。
 
+### 0. 多项目工作区一键运行（推荐，零侵入业务仓库）
+
+复制 `profiles/workspace.example.js` 为 `profiles/workspace.js`（已加入 `.gitignore`），在 `projects` 里配置各项目的 **Git 仓库链接（`repo`）** 或 **本机路径（`root`）**，即可在 `code-audit` 中一键批量分析：
+
+```bash
+npm run audit          # 全维度：文件 + 导出 + 接口（自动克隆/同步 repo 项目并复用缓存）
+npm run audit:api      # 仅接口维度 + Nginx 日志汇总
+npm run audit:files    # 仅文件维度
+npm run audit:exports  # 仅导出维度
+
+# 按需筛选项目或跳过拉取：
+node bin/code-audit.js run --only api,exports --project app-a --no-sync
+```
+
 ### 1. 文件维度
 
 ```bash

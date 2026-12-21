@@ -95,16 +95,57 @@ function stemOf(path) {
 }
 
 /**
+ * 批量查历史时共享的仓库级上下文（只与 root + rev 有关，和具体文件无关）：
+ * - renameCommits：主线上所有含改名的提交（避免 N 个文件重复跑 N 次全库 -M 扫描）
+ * - order：主线提交顺序（避免 N 个文件重复跑 N 次 rev-list）
+ * - renamesIn(hash)：按提交号缓存改名映射（避免 N 个文件对每个改名提交重复跑 git diff -M）
+ * - showFile(commit, file)：按提交+路径缓存源码内容（有容量上限）
+ * @param {string} root
+ * @param {string} rev
+ */
+export function createRefsContext(root, rev = 'HEAD') {
+  const renameOut = git(root, ['log', rev, '--first-parent', '-m', '-M', '--diff-filter=R', '--date=short', `--format=${COMMIT_FORMAT}`])
+  const renameCommits = renameOut.split('\n').filter(Boolean).map(parseCommit)
+  const order = new Map(
+    git(root, ['rev-list', '--first-parent', '--reverse', rev])
+      .split('\n')
+      .filter(Boolean)
+      .map((h, i) => [h, i])
+  )
+  const renamesCache = new Map()
+  const blobCache = new Map()
+  const MAX_BLOBS = 500
+
+  return {
+    renameCommits,
+    order,
+    renamesIn(hash) {
+      if (!renamesCache.has(hash)) renamesCache.set(hash, renamesIn(root, hash))
+      return renamesCache.get(hash)
+    },
+    showFile(commit, file) {
+      const key = `${commit}:${file}`
+      if (blobCache.has(key)) return blobCache.get(key)
+      const content = git(root, ['show', key])
+      if (blobCache.size >= MAX_BLOBS) blobCache.delete(blobCache.keys().next().value)
+      blobCache.set(key, content)
+      return content
+    }
+  }
+}
+
+/**
  * 某个提交时，哪些文件引用了目标
  * @param {string | {terms: string[], isRef: Function}} matcher pattern（字符串）或 makeRefMatcher 的结果；
  *   传字符串时，目标文件的路径取 exclude
  * @param {string | Set<string>} [exclude] 要排除的文件（目标文件自己），可以传多个路径
  * @param {readonly string[]} [extensions] 只在这些扩展名的文件里找，默认取 DEFAULT_CONFIG
  * @param {Record<string, string>} [aliases] 传字符串 matcher 时用
+ * @param {ReturnType<typeof createRefsContext> | null} [ctx] 可选共享上下文
  * @returns {Set<string>} 引用方文件路径
  * 仓库、提交号无效等错误会抛出，不会当成「没有引用」
  */
-export function refsAt(root, commit, matcher, exclude, extensions = DEFAULT_CONFIG.extensions, aliases = {}) {
+export function refsAt(root, commit, matcher, exclude, extensions = DEFAULT_CONFIG.extensions, aliases = {}, ctx = null) {
   const skip = exclude instanceof Set ? exclude : new Set(exclude ? [exclude] : [])
   const m = typeof matcher === 'string' ? makeRefMatcher({ paths: [...skip], pattern: matcher, aliases }) : matcher
 
@@ -128,7 +169,8 @@ export function refsAt(root, commit, matcher, exclude, extensions = DEFAULT_CONF
     if (skip.has(file)) continue
 
     // 读出这个提交时的完整文件，解析 import 确认
-    if (m.isRef(file, git(root, ['show', `${commit}:${file}`]))) files.add(file)
+    const content = ctx ? ctx.showFile(commit, file) : git(root, ['show', `${commit}:${file}`])
+    if (m.isRef(file, content)) files.add(file)
   }
   return files
 }
@@ -145,8 +187,9 @@ export function refsAt(root, commit, matcher, exclude, extensions = DEFAULT_CONF
  * @param {string | string[]} [opts.exclude] 目标文件：传当前路径，或传它用过的全部路径
  * @param {readonly string[]} [opts.extensions] 只在这些扩展名的文件里找引用方，默认取 DEFAULT_CONFIG
  * @param {Record<string, string>} [opts.aliases] 解析 import 路径用的别名
+ * @param {ReturnType<typeof createRefsContext> | null} [opts.ctx] 批量查询共享上下文
  */
-export function buildTimeline(root, pattern, { rev = 'HEAD', exclude, extensions = DEFAULT_CONFIG.extensions, aliases = {} } = {}) {
+export function buildTimeline(root, pattern, { rev = 'HEAD', exclude, extensions = DEFAULT_CONFIG.extensions, aliases = {}, ctx = null } = {}) {
   // 目标文件改名前的旧路径也要排除，否则旧提交里它自己会被当成引用方
   // 传数组：调用方已经查好了全部路径（如 traceOrigin 的结果）；传字符串：这里用 --follow 查
   const skip = Array.isArray(exclude)
@@ -179,36 +222,43 @@ export function buildTimeline(root, pattern, { rev = 'HEAD', exclude, extensions
   // 只改名、内容没改的提交没有改动的行，-G 找不到：引用方在这种提交里改了名，也要拍快照。
   // 主线上有改名的提交另外找出来，按主线顺序和上面的合在一起；只有改名里有当时的引用方时才拍快照
   const commits = new Map(out.split('\n').filter(Boolean).map((l) => [parseCommit(l).hash, { commit: parseCommit(l), byRename: false }]))
-  const renameOut = git(root, ['log', rev, '--first-parent', '-m', '-M', '--diff-filter=R', '--date=short', `--format=${COMMIT_FORMAT}`])
-  for (const l of renameOut.split('\n').filter(Boolean)) {
-    const c = parseCommit(l)
+  const renameCommits = ctx
+    ? ctx.renameCommits
+    : git(root, ['log', rev, '--first-parent', '-m', '-M', '--diff-filter=R', '--date=short', `--format=${COMMIT_FORMAT}`])
+        .split('\n')
+        .filter(Boolean)
+        .map(parseCommit)
+  for (const c of renameCommits) {
     if (!commits.has(c.hash)) commits.set(c.hash, { commit: c, byRename: true })
   }
-  const order = new Map(
-    git(root, ['rev-list', '--first-parent', '--reverse', rev])
-      .split('\n')
-      .filter(Boolean)
-      .map((h, i) => [h, i])
-  )
+  const order = ctx
+    ? ctx.order
+    : new Map(
+        git(root, ['rev-list', '--first-parent', '--reverse', rev])
+          .split('\n')
+          .filter(Boolean)
+          .map((h, i) => [h, i])
+      )
+  const getRenames = (hash) => (ctx ? ctx.renamesIn(hash) : renamesIn(root, hash))
   const ordered = [...commits.values()].sort((a, b) => order.get(a.commit.hash) - order.get(b.commit.hash))
 
   const timeline = []
   let prev = new Set()
   for (const { commit, byRename } of ordered) {
     if (byRename) {
-      const renamed = renamesIn(root, commit.hash)
+      const renamed = getRenames(commit.hash)
       // 改名的是引用方，或者是目标自己（路径变了，同一个 import 指向的可能不一样了）才拍快照
       const touchesTarget = [...renamed].some(([a, b]) => skip.has(a) || skip.has(b))
       if (!touchesTarget && ![...prev].some((f) => renamed.has(f))) continue
     }
     // 粗筛用全部路径的文件名，确认时只认当时的路径
     const here = newestFirst.find((p) => exists(root, commit.hash, p))
-    const now = refsAt(root, commit.hash, { terms: matcher.terms, isRef: matcherAt(commit.hash).isRef }, here, extensions)
+    const now = refsAt(root, commit.hash, { terms: matcher.terms, isRef: matcherAt(commit.hash).isRef }, here, extensions, aliases, ctx)
 
     const added = [...now].filter((f) => !prev.has(f))
     const removed = [...prev].filter((f) => !now.has(f))
     // 引用方改了名：同一次提交里一个引用方消失、一个出现，git 认得出是改名，记一条 rename，不记成去掉 + 新增
-    const renames = added.length > 0 && removed.length > 0 ? renamesIn(root, commit.hash) : new Map()
+    const renames = added.length > 0 && removed.length > 0 ? getRenames(commit.hash) : new Map()
     for (const f of removed) {
       const to = renames.get(f)
       if (to && added.includes(to)) {

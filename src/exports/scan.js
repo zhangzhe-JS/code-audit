@@ -61,19 +61,27 @@ export const EXPORT_SUGGESTIONS = Object.freeze({
  * @param {string} [opts.rev]
  * @param {string} [opts.knipDir]
  * @param {typeof runKnip} [opts.run]
+ * @param {{files: ReturnType<typeof scanFiles>, mainRun: any, testRun: any}} [opts.sharedScan] 复用同一项目已跑过的文件维度 + knip(exports) 扫描结果
  */
-export function scanExports({ root, project, config = DEFAULT_CONFIG, rev = 'HEAD', knipDir, run = runKnip }) {
+export function scanExports({ root, project, config = DEFAULT_CONFIG, rev = 'HEAD', knipDir, run = runKnip, sharedScan }) {
   // 1. 文件维度 + knip 报出没人用的导出：区分只用项目入口的那次和加上测试入口的那次
-  const testSet = new Set(config.testEntries)
+  let files
   let mainRun = null
   let testRun = null
-  const capture = (args) => {
-    const r = run({ ...args, exports: true })
-    if (args.config.entry.some((e) => testSet.has(e))) testRun = r
-    else mainRun = r
-    return r
+  if (sharedScan) {
+    files = sharedScan.files
+    mainRun = sharedScan.mainRun
+    testRun = sharedScan.testRun
+  } else {
+    const testSet = new Set(config.testEntries)
+    const capture = (args) => {
+      const r = run({ ...args, exports: true })
+      if (args.config.entry.some((e) => testSet.has(e))) testRun = r
+      else mainRun = r
+      return r
+    }
+    files = scanFiles({ root, project, config, rev, knipDir, run: capture })
   }
-  const files = scanFiles({ root, project, config, rev, knipDir, run: capture })
   const commit = files.candidates.rev
   const unreachable = new Set(mainRun.unusedFiles)
   const unusedMain = mainRun.unusedExports ?? new Map()

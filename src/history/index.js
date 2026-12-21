@@ -14,10 +14,11 @@ import { DEFAULT_CONFIG } from '../core/config.js'
  *                                不传时由文件最初的路径和 config.sourceRoots 推出；推不出来就报错
  * @param {string} [opts.rev]     查到哪个提交为止，默认 HEAD
  * @param {Readonly<import('../core/config.js').Config>} [opts.config] 项目配置，默认 DEFAULT_CONFIG
+ * @param {ReturnType<import('./refs.js').createRefsContext> | null} [opts.ctx] 批量查询共享上下文
  * @returns {{pattern: string, paths: string[], history: import('../core/schema.js').History}}
  *   paths：文件用过的所有路径，从当前到最初
  */
-export function traceHistory({ root, file, pattern, rev = 'HEAD', config = DEFAULT_CONFIG }) {
+export function traceHistory({ root, file, pattern, rev = 'HEAD', config = DEFAULT_CONFIG, ctx = null }) {
   const { introduced, paths } = traceOrigin(root, file, rev)
   if (!introduced) {
     throw new Error(`在 ${rev} 之前的历史里找不到文件：${file}`)
@@ -33,7 +34,7 @@ export function traceHistory({ root, file, pattern, rev = 'HEAD', config = DEFAU
     )
   }
 
-  const timeline = buildTimeline(root, usedPattern, { rev, exclude: paths, extensions: config.extensions, aliases: config.aliases })
+  const timeline = buildTimeline(root, usedPattern, { rev, exclude: paths, extensions: config.extensions, aliases: config.aliases, ctx })
   const lostRef = findLostRef(timeline)
 
   // 引入的是合并提交：补上分支上真正新增这个文件的提交

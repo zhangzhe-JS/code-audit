@@ -88,8 +88,11 @@ export function summarizeHistory(defs, newer = byDate) {
   // 每处定义都要有证据：不能用某一处的失去引用掩盖另一处未查明的历史。
   if (dead.some((d) => !d.history || d.history.unresolved || (!d.history.lostRef && !(d.history.lostRef === null && d.history.introduced)))) return null
   const lost = dead.map((d) => d.history.lostRef).filter(Boolean).sort((a, b) => newer(a.commit, b.commit))
-  // 展示最近一次失去引用，但任何一处只按名字匹配，整个接口仍需审核。
-  if (lost.length > 0) return { type: 'lost', ...lost[0], weak: lost.some((h) => h.weak) }
+  // 展示最近一次失去引用，同时顺手保留最早的新增提交（方便找原作者确认）；任何一处只按名字匹配，整个接口仍需审核。
+  if (lost.length > 0) {
+    const intro = dead.map((d) => d.history.introduced).filter(Boolean).sort((a, b) => newer(b, a))[0] ?? null
+    return { type: 'lost', ...lost[0], ...(intro ? { introduced: intro } : {}), weak: lost.some((h) => h.weak) }
+  }
   if (dead.length > 0 && dead.every((d) => d.history && d.history.lostRef === null && d.history.introduced && !d.history.unresolved)) {
     const intro = dead.map((d) => d.history.introduced).sort((a, b) => newer(b, a))
     return { type: 'never', introduced: intro[0] }
@@ -128,7 +131,12 @@ export function traceDefinition({ root, rev, file, fn, config, maxCommits = 40, 
       if (path === file) {
         // 同一个文件里删掉的调用（本文件内部在用的函数不再调用它）
         const own = removed.find((l) => word.test(l) && !declaration.test(l))
-        if (own && !stillRefers(path)) return { lostRef: withBranch(root, { commit: commitInfo(root, c), from: path, text: own.trim().slice(0, 200), weak: false }, fn), introduced: null }
+        if (own && !stillRefers(path)) {
+          return {
+            lostRef: withBranch(root, { commit: commitInfo(root, c), from: path, text: own.trim().slice(0, 200), weak: false }, fn),
+            introduced: findDefined(root, rev, file, fn)
+          }
+        }
         if (own) stillUsedBy ??= path
         continue
       }
@@ -141,11 +149,16 @@ export function traceDefinition({ root, rev, file, fn, config, maxCommits = 40, 
       const before = readCode(root, `${c}^1`, path)
       if (before === null) continue
       const imp = importsTarget({ code: before, from: path, file, fn, aliases: config.aliases })
-      if (imp === 'module') return { lostRef: withBranch(root, { commit: commitInfo(root, c), from: path, text: hit.trim().slice(0, 200), weak: false }, fn), introduced: null }
+      if (imp === 'module') {
+        return {
+          lostRef: withBranch(root, { commit: commitInfo(root, c), from: path, text: hit.trim().slice(0, 200), weak: false }, fn),
+          introduced: findDefined(root, rev, file, fn)
+        }
+      }
       if (imp === 'name' && !weak) weak = withBranch(root, { commit: commitInfo(root, c), from: path, text: hit.trim().slice(0, 200), weak: true }, fn)
     }
   }
-  if (weak) return { lostRef: weak, introduced: null }
+  if (weak) return { lostRef: weak, introduced: findDefined(root, rev, file, fn) }
   // 看了上限个候选提交还没找到：不能说「从没被调用」，只能说没查到
   if (capped) return { lostRef: null, introduced: null, unresolved: `看了 ${maxCommits} 个改动过 ${fn} 的提交还没找到` }
   // 有文件改过调用、之后一直还引用着它（比如引用方自己走不到、没被认出来）：不是「从没被调用」
@@ -170,7 +183,7 @@ function traceViaDeadCallers({ root, rev, file, fn, callers, config, newer = byD
     }
   }
   found.sort((a, b) => newer(a.commit, b.commit))
-  if (found.length > 0) return { lostRef: found[0], introduced: null }
+  if (found.length > 0) return { lostRef: found[0], introduced: findDefined(root, rev, file, fn) }
   // 引用方也查不到失去入口的提交（比如它自己也只被死代码引用）：不是「从没被调用」，交给人看
   return { lostRef: null, deadCallers: callers, introduced: null, unresolved: `仍被没人用的文件引用（${callers.slice(0, 3).join('、')}），没查到它们失去入口的提交` }
 }

@@ -36,7 +36,13 @@ export async function run(argv) {
   const asks = ['api', 'similar', 'search', 'file'].filter((k) => values[k] !== undefined)
   if (asks.length !== 1) return fail(`要在 --api、--similar、--search、--file 里选一个\n\n${USAGE}`)
   try {
-    const files = [...(values.in ?? []), ...(values.dir ? readdirSync(values.dir).filter((f) => f.endsWith('.json')).sort().map((f) => join(values.dir, f)) : [])]
+    const dirFiles = values.dir
+      ? readdirSync(values.dir)
+          .filter((f) => f.endsWith('.json') && !f.startsWith('.') && !f.endsWith('.files.json'))
+          .sort()
+          .map((f) => join(values.dir, f))
+      : []
+    const files = [...(values.in ?? []), ...dirFiles]
     if (files.length === 0) throw new Error('没有结果文件：用 --in 或 --dir 指定 code-audit api / exports 的结果')
     const index = loadIndex(files)
     const ask = asks[0]
@@ -60,6 +66,9 @@ function render(ask, r) {
         const h = m.history
         const c = h.type === 'never' ? h.introduced : h.commitFrom ?? h.commit
         out.push(`    ${h.type === 'never' ? '从没被调用，定义于' : '停用于'} ${c.date} ${c.hash.slice(0, 8)} ${c.author}：${c.subject}`)
+        if (h.type === 'lost' && h.introduced) {
+          out.push(`    新增于 ${h.introduced.date} ${h.introduced.hash.slice(0, 8)} ${h.introduced.author}：${h.introduced.subject}`)
+        }
       }
     }
   } else if (ask === 'similar') {

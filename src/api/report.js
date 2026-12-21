@@ -190,11 +190,17 @@ function menuText(r) {
   return parts.join('\n')
 }
 
+function introducedText(h) {
+  if (!h?.introduced) return ''
+  return `${h.introduced.date} ${h.introduced.hash.slice(0, 8)} ${h.introduced.author}：${h.introduced.subject}`
+}
+
 function historyText(h) {
   if (!h) return ''
-  if (h.type === 'never') return `从没被调用；定义于 ${h.introduced.date} ${h.introduced.hash.slice(0, 8)} ${h.introduced.author}：${h.introduced.subject}`
+  if (h.type === 'never') return `从没被调用；定义于 ${introducedText(h)}`
   const c = h.commitFrom ?? h.commit
-  return `${c.date} ${c.hash.slice(0, 8)} ${c.author}：${c.subject}（${h.from}${h.via === 'dead-caller' ? ' 失去入口' : ' 删掉调用'}）`
+  const lost = `${c.date} ${c.hash.slice(0, 8)} ${c.author}：${c.subject}（${h.from}${h.via === 'dead-caller' ? ' 失去入口' : ' 删掉调用'}）`
+  return h.introduced ? `${lost}；新增于 ${introducedText(h)}` : lost
 }
 
 /** CSV（UTF-8 带 BOM，Excel 直接打开不乱码） */
@@ -202,7 +208,7 @@ export function toCsv(report) {
   const names = report.projects.map((p) => p.name)
   const hasLogs = Boolean(report.nginxLogs)
   const logHeaders = hasLogs ? ['日志调用次数', '日志最后调用日期', '日志来源'] : []
-  const header = ['结论', '证据等级', '缺口/阻断', '方法', '路径', ...names, '使用菜单', '依据', '定义位置', '在用的引用方', '停用 / 定义提交', ...logHeaders, '后端处理意见']
+  const header = ['结论', '证据等级', '缺口/阻断', '方法', '路径', ...names, '使用菜单', '依据', '定义位置', '在用的引用方', '停用 / 定义提交', '新增提交', ...logHeaders, '后端处理意见']
   const esc = (v) => {
     const s = String(v ?? '')
     const formulaSafe = /^[=+\-@]/.test(s) ? `'${s}` : s
@@ -223,6 +229,7 @@ export function toCsv(report) {
       r.definitions.map((d) => `${d.project}:${d.file}:${d.line} ${d.fn}`).join('\n'),
       r.callers.slice(0, 10).join('\n') + (r.callers.length > 10 ? `\n…共 ${r.callers.length} 处` : ''),
       r.history.map((h) => `${h.project}：${historyText(h)}`).join('\n'),
+      r.history.filter((h) => h.introduced).map((h) => `${h.project}：${introducedText(h)}`).join('\n'),
       ...logCols,
       ''
     ].map(esc).join(','))

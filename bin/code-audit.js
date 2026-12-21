@@ -6,6 +6,7 @@
  * load  命令加载路径
 **/
 const commands = {
+    run: { desc: '一键运行：按工作区配置（本地路径或 Git 链接）批量扫描文件/导出/接口并出报告', load: () => import('../src/commands/run.js') },
     scan: { desc: '采集 + 判定，输出候选清单 JSON', load: () => import('../src/commands/scan.js') },
     history: { desc: '补充 git 历史：引入、失去引用', load: () => import('../src/commands/history.js') },
     verify: { desc: '在临时目录里实删候选，和构建 / 测试的基线比较', load: () => import('../src/commands/verify.js') },
