@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
-import { DEFAULT_CONFIG, resolveConfig, loadProfile } from '../src/core/config.js'
+import { DEFAULT_CONFIG, resolveConfig, loadProfile, isQuarantinedPath, parseDeprecatedFlag, withScanDeprecated } from '../src/core/config.js'
 
 test('不传配置时得到默认值', () => {
   assert.deepEqual(resolveConfig(), DEFAULT_CONFIG)
@@ -139,4 +139,33 @@ test('reviewedDynamicLoads：写错时报错，理由不能空着', () => {
   for (const re of [/\[0\] 必须是对象/, /\[1\]\.from/, /\[2\]\.from/, /\[3\]\.expr/, /\[4\]\.reason 必须写确认的理由/, /\[5\] 不认识的字段：line/]) {
     assert.match(msg, re)
   }
+})
+
+test('scanDeprecated 配置校验与工具函数', () => {
+  assert.equal(resolveConfig().scanDeprecated, true)
+  assert.equal(resolveConfig({ scanDeprecated: false }).scanDeprecated, false)
+  assert.throws(() => resolveConfig({ scanDeprecated: 'no' }), /scanDeprecated 必须是布尔值/)
+
+  // nearby 模式按 dirName 匹配任意层级目录
+  const nearby = resolveConfig()
+  assert.equal(isQuarantinedPath('src/utils/_deprecated/old.js', nearby), true)
+  assert.equal(isQuarantinedPath('src/_deprecated/a/b.js', nearby), true)
+  assert.equal(isQuarantinedPath('src/utils/_deprecated.js', nearby), false)
+  assert.equal(isQuarantinedPath('src/utils/active.js', nearby), false)
+
+  // central 模式匹配 quarantine.dir
+  const central = resolveConfig({ quarantine: { layout: 'central', dir: 'src/archive', base: 'src', dirName: '_deprecated' } })
+  assert.equal(isQuarantinedPath('src/archive/utils/old.js', central), true)
+  assert.equal(isQuarantinedPath('src/utils/_deprecated/old.js', central), true)
+  assert.equal(isQuarantinedPath('src/utils/active.js', central), false)
+
+  // CLI 选项解析与覆盖
+  assert.equal(parseDeprecatedFlag({}), undefined)
+  assert.equal(parseDeprecatedFlag({ 'skip-deprecated': true }), false)
+  assert.equal(parseDeprecatedFlag({ 'include-deprecated': true }), true)
+  assert.throws(() => parseDeprecatedFlag({ 'skip-deprecated': true, 'include-deprecated': true }), /不能同时指定/)
+
+  const overridden = withScanDeprecated(nearby, false)
+  assert.equal(overridden.scanDeprecated, false)
+  assert.equal(withScanDeprecated(nearby, undefined), nearby)
 })

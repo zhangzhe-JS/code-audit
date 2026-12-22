@@ -9,9 +9,11 @@
  * 只读：代码导出到系统临时目录，依赖克隆一份，构建、测试都在那里跑；目标仓库不写任何东西
  */
 import { parseArgs } from 'node:util'
+import { existsSync, unlinkSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { loadProfile } from '../core/config.js'
 import { assertOutsideRepo, pathExists, readJson, writeFileSafely } from '../core/output.js'
+import { resolveWorkspaceProject } from './run.js'
 import { MAX_ROUNDS, verifyReport } from '../verify/index.js'
 import { git } from '../history/git.js'
 import { createWorkspace } from '../verify/workspace.js'
@@ -20,6 +22,7 @@ import { tail } from '../verify/run-command.js'
 import { inspectEnvironment } from '../verify/environment.js'
 
 const USAGE = `用法：
+  code-audit verify --project <项目名>                                     从 workspace.js 读取配置并验证（推荐）
   code-audit verify --root <仓库> --profile <配置>                          试跑基线
   code-audit verify --root <仓库> --profile <配置> --in <数据> --out <结果>  删掉候选后和基线比较
 
@@ -34,6 +37,9 @@ const USAGE = `用法：
 会执行项目自己的命令（构建脚本等）：只在系统临时目录里的拷贝上跑，依赖克隆一份，不碰原项目。
 
 选项：
+  --project  从工作区配置（默认 profiles/workspace.js）按项目名自动读取 root / profile / files.json，
+             验证结果写入 <cacheDir>/<项目名>.verified.json
+  --config   工作区配置文件，默认 profiles/workspace.js（配合 --project 使用）
   --root     仓库目录，默认当前目录
   --profile  项目配置文件（必填），要写 verify 的命令，如：
                verify: { build: 'npm run build', test: 'npm test', bundler: 'vite' }
@@ -52,6 +58,8 @@ export async function run(argv) {
     ;({ values } = parseArgs({
       args: argv,
       options: {
+        project: { type: 'string' },
+        config: { type: 'string' },
         root: { type: 'string' },
         profile: { type: 'string' },
         rev: { type: 'string' },
@@ -69,19 +77,39 @@ export async function run(argv) {
     console.log(USAGE)
     return
   }
-  if (!values.profile) return fail(`缺少 --profile（要在配置里写 verify 的命令）\n\n${USAGE}`)
-
-  const root = resolve(values.root ?? '.')
-  if (values.in) {
-    if (values.rev) return fail('带 --in 时用数据里记录的提交，不能再传 --rev')
-    if (values.keep) return fail('--keep 只用于试跑基线')
-    return verifyData(root, values)
+  let resolved = { ...values, overwriteOut: false }
+  if (values.project) {
+    try {
+      const wp = await resolveWorkspaceProject({ configPath: values.config, projectName: values.project })
+      resolved.root = values.root ?? wp.root
+      resolved.profile = values.profile ?? wp.profile
+      if (!values.in) {
+        if (!pathExists(wp.filesJson)) {
+          return fail(`找不到扫描结果：${wp.filesJson}\n请先运行：npm run audit:files -- --project ${wp.name} --skip-deprecated`)
+        }
+        resolved.in = wp.filesJson
+      }
+      if (!values.out) {
+        resolved.out = wp.verifiedJson
+        resolved.overwriteOut = true
+      }
+    } catch (e) {
+      return fail(e.message)
+    }
   }
-  if (values.out) return fail('--out 要和 --in 一起用')
-  const rev = values.rev ?? 'HEAD'
+  if (!resolved.profile) return fail(`缺少 --profile（或传 --project 从 profiles/workspace.js 自动读取）\n\n${USAGE}`)
+
+  const root = resolve(resolved.root ?? '.')
+  if (resolved.in) {
+    if (resolved.rev) return fail('带 --in 时用数据里记录的提交，不能再传 --rev')
+    if (resolved.keep) return fail('--keep 只用于试跑基线')
+    return verifyData(root, resolved)
+  }
+  if (resolved.out) return fail('--out 要和 --in 一起用')
+  const rev = resolved.rev ?? 'HEAD'
   let ws = null
   try {
-    const config = await loadProfile(values.profile)
+    const config = await loadProfile(resolved.profile)
     if (!config.verify.build && !config.verify.test) {
       throw new Error(`配置里没有写 verify 的命令。命令没有默认值：各项目不同，猜错了就是乱跑。\n${suggestScripts(root, rev)}`)
     }
@@ -138,7 +166,7 @@ async function verifyData(root, values) {
     // 先检查输出位置再开始：跑一遍要几分钟，别跑完才发现写不进去
     if (values.out) {
       assertOutsideRepo(values.out, root)
-      if (pathExists(values.out)) throw new Error(`输出文件已存在：${resolve(values.out)}（工具不覆盖已有文件，请换一个文件名）`)
+      if (!values.overwriteOut && pathExists(values.out)) throw new Error(`输出文件已存在：${resolve(values.out)}（工具不覆盖已有文件，请换一个文件名）`)
     }
     const started = Date.now()
     const log = (msg) => console.error(msg)
@@ -162,7 +190,16 @@ async function verifyData(root, values) {
       log(`  删掉后新增的构建警告 ${summary.newWarnings.length} 条（不算失败，请人工看一下）：`)
       for (const w of summary.newWarnings.slice(0, 10)) log(`    - ${w}`)
     }
+    if (summary.blackboxDiff) {
+      const bb = summary.blackboxDiff
+      if (bb.passed) {
+        log(`  黑盒产物模块 Diff：通过（基线 ${bb.baselineModules} 个模块，模拟隔离后 ${bb.afterModules} 个模块，无缺失、无隔离目录反扫）`)
+      } else {
+        log(`  黑盒产物模块 Diff：发现风险（构建${bb.buildOk ? '通过' : '失败'}，缺失基线模块 ${bb.missingModules.length} 个，反扫渗入 ${bb.leakedDeprecated.length} 个）`)
+      }
+    }
     if (values.out) {
+      if (values.overwriteOut && existsSync(values.out)) unlinkSync(values.out)
       writeFileSafely(values.out, json)
       log(`结果写入：${resolve(values.out)}`)
     } else {

@@ -8,7 +8,7 @@
  */
 import { parseArgs } from 'node:util'
 import { basename, resolve } from 'node:path'
-import { loadProfile } from '../core/config.js'
+import { loadProfile, parseDeprecatedFlag, withScanDeprecated } from '../core/config.js'
 import { assertOutsideRepo, pathExists, writeFileSafely } from '../core/output.js'
 import { scanApi } from '../api/scan.js'
 import { traceApiHistory } from '../api/history.js'
@@ -26,8 +26,10 @@ const USAGE = `用法：code-audit api --root <仓库> --profile <配置> [选�
   --rev      分析哪个提交，默认 HEAD
   --project  写进结果的项目名，默认取仓库目录名
   --knip     knip 的安装目录；不传时用 code-audit 自己安装的 knip
-  --history  给没人用的接口查 git 历史：什么时候、哪个提交、为什么不再调用；从没调用过的查定义时间
-  -h, --help 显示帮助`
+  --history            给没人用的接口查 git 历史：什么时候、哪个提交、为什么不再调用；从没调用过的查定义时间
+  --skip-deprecated    跳过已隔离目录（quarantine.dirName，默认 _deprecated）中的文件
+  --include-deprecated 扫描已隔离目录中的文件（覆盖 profile 中的 scanDeprecated: false）
+  -h, --help           显示帮助`
 
 export async function run(argv) {
   let values
@@ -42,6 +44,8 @@ export async function run(argv) {
         project: { type: 'string' },
         knip: { type: 'string' },
         history: { type: 'boolean' },
+        'skip-deprecated': { type: 'boolean' },
+        'include-deprecated': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' }
       }
     }))
@@ -56,7 +60,7 @@ export async function run(argv) {
 
   const root = resolve(values.root ?? '.')
   try {
-    const config = await loadProfile(values.profile)
+    const config = withScanDeprecated(await loadProfile(values.profile), parseDeprecatedFlag(values))
     if (values.out) {
       assertOutsideRepo(values.out, root)
       if (pathExists(values.out)) throw new Error(`输出文件已存在：${resolve(values.out)}（工具不覆盖已有文件，请换一个文件名）`)

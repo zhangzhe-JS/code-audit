@@ -13,14 +13,17 @@
 import { parseArgs } from 'node:util'
 import { resolve } from 'node:path'
 import { loadProfile } from '../core/config.js'
-import { readJson } from '../core/output.js'
+import { pathExists, readJson } from '../core/output.js'
 import { validate } from '../core/schema.js'
+import { resolveWorkspaceProject } from './run.js'
 import { git } from '../history/git.js'
 import { buildPlan } from '../quarantine/plan.js'
 import { makeRecaptureCheck } from '../quarantine/recapture.js'
 import { applyPlan, currentBranch } from '../quarantine/apply.js'
 
-const USAGE = `用法：code-audit quarantine --root <仓库> --profile <配置> --in <verified.json> [--apply]
+const USAGE = `用法：
+  code-audit quarantine --project <项目名> [--apply]                                      从 workspace.js 读取配置（推荐）
+  code-audit quarantine --root <仓库> --profile <配置> --in <verified.json> [--apply]     手动指定路径
 
 把 dead / dead-only-ref、并且实删验证通过的文件移进隔离区，加头注释，修正相对路径，更新隔离目录的 README。
 默认就近隔离：放进文件所在目录下的 _deprecated（src/a/b.js → src/a/_deprecated/b.js）；
@@ -28,6 +31,8 @@ const USAGE = `用法：code-audit quarantine --root <仓库> --profile <配置>
 不带 --apply 只打印计划；带 --apply 时在工作区里做好隔离，不建分支、不提交，提交交给开发人员。
 
 选项：
+  --project      从工作区配置（默认 profiles/workspace.js）按项目名自动读取 root / profile / verified.json
+  --config       工作区配置文件，默认 profiles/workspace.js（配合 --project 使用）
   --root         仓库目录，默认当前目录
   --profile      项目配置文件（必填）；隔离方式在 quarantine 里配置：
                    { layout: 'nearby', dirName: '_deprecated' }（默认，就近）
@@ -43,6 +48,8 @@ export async function run(argv) {
     ;({ values } = parseArgs({
       args: argv,
       options: {
+        project: { type: 'string' },
+        config: { type: 'string' },
         root: { type: 'string' },
         profile: { type: 'string' },
         in: { type: 'string' },
@@ -58,14 +65,32 @@ export async function run(argv) {
     console.log(USAGE)
     return
   }
-  if (!values.profile) return fail(`缺少 --profile\n\n${USAGE}`)
-  if (!values.in) return fail(`缺少 --in（verify 输出的数据）\n\n${USAGE}`)
+  let rootArg = values.root
+  let profileArg = values.profile
+  let inArg = values.in
+  if (values.project) {
+    try {
+      const wp = await resolveWorkspaceProject({ configPath: values.config, projectName: values.project })
+      rootArg = values.root ?? wp.root
+      profileArg = values.profile ?? wp.profile
+      if (!inArg) {
+        if (!pathExists(wp.verifiedJson)) {
+          return fail(`找不到实删验证结果：${wp.verifiedJson}\n请先运行：npm run verify -- --project ${wp.name}`)
+        }
+        inArg = wp.verifiedJson
+      }
+    } catch (e) {
+      return fail(e.message)
+    }
+  }
+  if (!profileArg) return fail(`缺少 --profile（或传 --project 从 profiles/workspace.js 自动读取）\n\n${USAGE}`)
+  if (!inArg) return fail(`缺少 --in（verify 输出的数据；或传 --project 自动读取）\n\n${USAGE}`)
 
-  const root = resolve(values.root ?? '.')
+  const root = resolve(rootArg ?? '.')
   const log = (msg) => console.error(msg)
   try {
-    const config = await loadProfile(values.profile)
-    const data = readJson(values.in)
+    const config = await loadProfile(profileArg)
+    const data = readJson(inArg)
     const errors = validate(data)
     if (errors.length > 0) throw new Error(`数据不符合格式：\n- ${errors.join('\n- ')}`)
 
@@ -109,7 +134,7 @@ export async function run(argv) {
     }
 
     const r = applyPlan({ root, plan, config, movedAt, branch, log })
-    printResult(r, root, log)
+    printResult(r, plan, root, log)
   } catch (e) {
     fail(e.message)
   }
@@ -133,13 +158,13 @@ function printPlan(plan, log) {
     for (const r of plan.readmes) log(`  - ${r.path}（${r.moves.length} 个文件，${r.exists ? '已有，在最后追加' : '新建'}）`)
   }
   if (plan.lintHints.length > 0) {
-    log('lint 等工具配置不自动改，需要的话手动加上：')
+    log('工程配置（lint / Sonar / 源码交付等）不自动改，请核对并补上：')
     for (const h of plan.lintHints) log(`  - ${h}`)
   }
 }
 
 /** 执行结果：改了什么。提交交给开发人员 */
-function printResult(r, root, log) {
+function printResult(r, plan, root, log) {
   log('\n隔离完成（只改了工作区，没有建分支、没有提交）：')
   log(`移动 ${r.moved.length} 个文件（git mv，改名已暂存）：`)
   for (const m of r.moved) log(`  - ${m.from} → ${m.to}`)
@@ -150,6 +175,10 @@ function printResult(r, root, log) {
   log(`加了头注释 ${r.headers.length} 个文件（未暂存）`)
   log(`README ${r.readmes.length} 份（未暂存）：`)
   for (const x of r.readmes) log(`  - ${x.path}（${x.created ? '新建' : '在最后追加'}）`)
+  if (plan.lintHints.length > 0) {
+    log('\n⚠️ 工程边界配置尚未排除隔离区（建议提交前补上）：')
+    for (const h of plan.lintHints) log(`  - ${h}`)
+  }
   log('\n接下来由开发人员审核后提交。建议先提交已暂存的改名，再提交其余改动：一起提交的话，小文件可能被 git 当成删了再新建，历史接不上')
   log(`  查看改动：git -C ${root} status；git -C ${root} diff`)
   log(`  不要了：git -C ${root} reset --hard HEAD，再删掉新建的 README（见上面「新建」的）`)

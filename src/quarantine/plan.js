@@ -107,8 +107,10 @@ export function buildPlan({ data, config, files, readFile, movedAt, branch, reca
     const { changes, unresolved } = rewriteRelativePaths({ content: readFile(from), from, to, moved, aliases: config.aliases, locate })
     let header = null
     let headerSkipped = null
+    const quarantineDir = central ? dir : posix.dirname(to)
+    const readmePath = `${quarantineDir}/README.md`
     try {
-      header = renderHeader(item, { config, movedAt, branch })
+      header = renderHeader(item, { config, movedAt, branch, quarantineDir, readmePath })
     } catch (e) {
       headerSkipped = e.message
     }
@@ -133,20 +135,55 @@ export function buildPlan({ data, config, files, readFile, movedAt, branch, reca
     moves,
     skipped: skipped.sort((a, b) => (a.file < b.file ? -1 : 1)),
     readmes,
-    lintHints: lintHints(fileSet, central ? `${dir}/**` : `**/${dirName}/**`)
+    lintHints: lintHints(fileSet, central ? `${dir}/**` : `**/${dirName}/**`, { readFile, dirName, central, dir })
   }
 }
 
 /**
- * lint 配置不自动改（各项目写法差别很大），只提示要加什么
+ * 工程边界配置不自动改（各项目写法差别很大），但检查是否已排除隔离目录并给出明确提示：
+ * ESLint、TypeScript、SonarQube、源码交付排除清单等
  */
-function lintHints(fileSet, glob) {
+function lintHints(fileSet, glob, { readFile, dirName, central, dir }) {
   const hints = []
-  if (fileSet.has('.eslintignore')) hints.push(`.eslintignore 里加一行：${glob}`)
+  const safeRead = (p) => {
+    try {
+      return readFile ? readFile(p) : ''
+    } catch {
+      return ''
+    }
+  }
+  const hasGlobalExclude = (content) => {
+    if (!content) return false
+    if (central) return content.includes(dir)
+    const escaped = dirName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return new RegExp(`(\\*\\*/${escaped}|^${escaped}(/|\\s|$)|['"]\\*\\*/${escaped})`, 'm').test(content)
+  }
+
+  if (fileSet.has('.eslintignore')) {
+    const content = safeRead('.eslintignore')
+    if (!hasGlobalExclude(content)) {
+      const hasNarrow = content.includes(dirName)
+      hints.push(
+        hasNarrow
+          ? `.eslintignore 目前仅排除了局部 ${dirName} 目录，建议统一改为：${central ? dir : `**/${dirName}`}`
+          : `.eslintignore 里加一行：${glob}`
+      )
+    }
+  }
   const flat = [...fileSet].find((f) => /^eslint\.config\.(js|mjs|cjs|ts)$/.test(f))
-  if (flat) hints.push(`${flat} 的 ignores 里加上：'${glob}'`)
+  if (flat && !hasGlobalExclude(safeRead(flat))) hints.push(`${flat} 的 ignores 里加上：'${glob}'`)
   const legacy = [...fileSet].find((f) => /^\.eslintrc(\.(js|cjs|json|yml|yaml))?$/.test(f))
-  if (legacy && !fileSet.has('.eslintignore')) hints.push(`${legacy} 的 ignorePatterns 里加上：'${glob}'`)
-  if (fileSet.has('tsconfig.json')) hints.push(`如果跑类型检查（vue-tsc / tsc），tsconfig.json 的 exclude 里可以加上：'${glob}'`)
+  if (legacy && !fileSet.has('.eslintignore') && !hasGlobalExclude(safeRead(legacy))) {
+    hints.push(`${legacy} 的 ignorePatterns 里加上：'${glob}'`)
+  }
+  if (fileSet.has('tsconfig.json') && !hasGlobalExclude(safeRead('tsconfig.json'))) {
+    hints.push(`如果跑类型检查（vue-tsc / tsc），tsconfig.json 的 exclude 里可以加上：'${glob}'`)
+  }
+  if (fileSet.has('sonar-project.properties') && !hasGlobalExclude(safeRead('sonar-project.properties'))) {
+    hints.push(`sonar-project.properties 的 sonar.exclusions 未排除隔离区（可能影响质量门禁），请加上：${glob}`)
+  }
+  if (fileSet.has('.deliver-source-exclude') && !hasGlobalExclude(safeRead('.deliver-source-exclude'))) {
+    hints.push(`.deliver-source-exclude 未排除隔离区（源码交付打包会带出内部隔离记录与 README），请加上：${central ? `${dir}/` : `**/${dirName}/`}`)
+  }
   return hints
 }

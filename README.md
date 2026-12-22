@@ -6,7 +6,7 @@
 2. **它是怎么变成没人用的？** 用 git 追溯引入、引用和失去引用的提交
 3. **删掉会不会出问题？** 在隔离的临时目录里实际删掉，再和构建、测试基线对比
 
-> 目前支持 Vue 项目（`.vue` 单文件组件及常见全局组件约定）。默认只读、配置驱动、不污染目标仓库（仅 `quarantine --apply` 会改动目标工作区）。完整接入步骤与结果解读见 [`docs/usage.md`](./docs/usage.md)，CI/MCP 接入见 [`docs/ci.md`](./docs/ci.md)。
+> 目前支持 Vue 项目（`.vue` 单文件组件及常见全局组件约定）。默认只读、配置驱动、不污染目标仓库（仅 `quarantine --apply` / `restore --apply` 会改动目标工作区）。**手把手瘦身操作手册见 [`docs/quickstart.md`](./docs/quickstart.md)**，完整原理与结果解读见 [`docs/usage.md`](./docs/usage.md)，CI/MCP 接入见 [`docs/ci.md`](./docs/ci.md)。
 
 ---
 
@@ -68,19 +68,47 @@ export default {
 
 所有命令默认从目标仓库的 git 提交（默认 `HEAD`，可用 `--rev` 指定）读取代码；输出路径不能位于被分析仓库内，也不会覆盖已有文件。
 
-### 0. 多项目工作区一键运行（推荐，零侵入业务仓库）
+### 0. 工作区快捷命令（推荐，免记长路径）
 
-复制 `profiles/workspace.example.js` 为 `profiles/workspace.js`（已加入 `.gitignore`），在 `projects` 里配置各项目的 **Git 仓库链接（`repo`）** 或 **本机路径（`root`）**，即可在 `code-audit` 中一键批量分析：
+复制 `profiles/workspace.example.js` 为 `profiles/workspace.js`（已加入 `.gitignore`），在 `projects` 里配置各项目的 **Git 仓库链接（`repo`）** 或 **本机路径（`root`）**，后续全程只需用 `--project <项目名>`：
+
+#### 日常扫描（只读，不改业务仓库）
 
 ```bash
 npm run audit          # 全维度：文件 + 导出 + 接口（自动克隆/同步 repo 项目并复用缓存）
-npm run audit:api      # 仅接口维度 + Nginx 日志汇总
 npm run audit:files    # 仅文件维度
 npm run audit:exports  # 仅导出维度
+npm run audit:api      # 仅接口维度 + Nginx 日志汇总
 
-# 按需筛选项目或跳过拉取：
-node bin/code-audit.js run --only api,exports --project app-a --no-sync
+# 只跑单个项目、跳过已有 _deprecated 隔离目录：
+npm run audit -- --project <项目名> --skip-deprecated
+npm run audit:files -- --project <项目名> --skip-deprecated
+
+# 临时扫描 _deprecated（覆盖配置里的 scanDeprecated: false）或强制重扫：
+npm run audit -- --project <项目名> --include-deprecated --fresh
 ```
+
+#### 从分析到隔离、恢复的完整步骤（前 3 步纯只读，仅 `--apply` 改工作区且不提交）
+
+```bash
+# 1) 扫描分析（只读，产物在 reports/api-head/）
+npm run audit:files -- --project <项目名> --skip-deprecated
+
+# 2) 实删验证（只读，在临时目录跑构建和测试，确认删掉不影响基线）
+npm run verify -- --project <项目名>
+
+# 3) 演练隔离计划（只读，先看要移动哪些文件、改哪些路径）
+npm run quarantine -- --project <项目名>
+
+# 4) 正式执行隔离（只改目标工作区：git mv 进 _deprecated + 写头注释 + 更新 README，不建分支不提交）
+npm run quarantine -- --project <项目名> --apply
+
+# 后期若已隔离的文件需要重新启用，可放回原位置（同样默认演练，加 --apply 才执行）：
+npm run restore -- --project <项目名> --file src/utils/_deprecated/old.js
+npm run restore -- --project <项目名> --file src/utils/_deprecated/old.js --apply
+```
+
+> 隔离或恢复执行前都会强制检查目标仓库**工作区干净**；执行后不满意可在目标仓库直接 `git reset --hard HEAD` 撤回。
 
 ### 1. 文件维度
 

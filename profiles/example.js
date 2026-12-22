@@ -18,9 +18,9 @@ export default {
   shortHashLength: 8,
 
   // 头注释的标题和结尾提示。默认只写「这是排查记录」，不包含任何流程要求
-  // 项目有隔离流程的话，在这里写上自己的约定，比如：
+  // 项目有隔离流程的话，在这里写上自己的约定；支持 {readme}（自动替换为该文件对应隔离目录的 README 路径）和 {dir}
   headerTitle: '[DEPRECATED] 已隔离：观察期后删除',
-  headerFooter: ['业务代码禁止 import 本文件；需要恢复时请移回原路径，并更新 src/_deprecated/README.md'],
+  headerFooter: ['业务代码禁止 import 本文件；需要恢复时请移回原路径，并更新 {readme}'],
 
   // 各扩展名的注释格式（block：/** *\/，html：<!-- -->），只需要写要补充或修改的
   headerStyles: { '.astro': 'html' },
@@ -42,6 +42,10 @@ export default {
   // 不列为候选的文件，比如测试用的 mock、只在构建时用的脚本
   scanIgnore: ['src/mock/**', 'src/tests/**'],
 
+  // 是否扫描已隔离目录（quarantine.dirName，默认 _deprecated）中的文件；默认 true，设为 false 时文件/导出/接口三维度统一跳过
+  // 也可在命令行临时传 --skip-deprecated 或 --include-deprecated 覆盖
+  scanDeprecated: true,
+
   // 人工确认过、不会加载本地源码的动态加载（路径开头就是变量时，scan 会把范围内的候选都判 unknown）
   // from、expr 照抄 scan 输出里的警告；reason 必填，会写进报告
   reviewedDynamicLoads: [
@@ -53,7 +57,8 @@ export default {
   branches: { ignore: ['origin/release/**'], maxAgeDays: 180 },
 
   // verify 在临时目录里跑的命令（没有默认值），必须能无人值守跑完
-  // bundler 可选：基线构建时记下打包器加载过的模块，加载过的候选不删（判 unknown）；可选 vite、webpack、vue-cli
+  // build 支持单条命令字符串，或数组（按顺序覆盖多客户/多环境构建变体，如 ['pnpm build:ci', 'pnpm build:client-a']）
+  // bundler 可选：基线构建与隔离前黑盒 Diff 均会记录打包器真实加载的模块，漏判模块或 _deprecated 反扫渗入会自动改判 unknown 不隔离
   // 配置文件不在默认位置（vite.config.*）时加 bundlerConfig: 'web/vite.config.ts'
   verify: { build: 'npm run build', test: 'npm test', timeoutSeconds: 1800, bundler: 'vite' },
 

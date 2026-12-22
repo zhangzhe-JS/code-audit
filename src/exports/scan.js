@@ -20,7 +20,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { DEFAULT_CONFIG } from '../core/config.js'
+import { DEFAULT_CONFIG, isQuarantinedPath } from '../core/config.js'
 import { TOOL } from '../core/tool.js'
 import { scan as scanFiles, matchesReview } from '../collect/scan.js'
 import { findKnip, runKnip } from '../collect/knip.js'
@@ -102,7 +102,9 @@ export function scanExports({ root, project, config = DEFAULT_CONFIG, rev = 'HEA
     const outsidePaths = outsideCode({ all: snap.list(['.']), sourceRoots: config.sourceRoots, extensions: config.extensions, exclude: (f) => testFiles.has(f) })
     snap.extract([...new Set([...allSources, ...declarations, ...outsidePaths])])
     const read = (path) => ({ path, content: readFileSync(join(snap.dir, path), 'utf8') })
-    const sources = allSources.filter((f) => !f.endsWith('.d.ts') && !testFiles.has(f)).map(read)
+    const sources = allSources
+      .filter((f) => !f.endsWith('.d.ts') && !testFiles.has(f) && (config.scanDeprecated || !isQuarantinedPath(f, config)))
+      .map(read)
     parsed = sources.map(({ path, content }) => ({ ...extractFile({ parser, path, content, calls: [] }), content }))
     outside = outsidePaths.map(read)
     declarations = declarations.map(read)

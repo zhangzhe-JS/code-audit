@@ -14,7 +14,7 @@
  *
  * 候选清单里写好状态、证据、引用，history 只补历史，不改结论
  */
-import { DEFAULT_CONFIG } from './../core/config.js'
+import { DEFAULT_CONFIG, isQuarantinedPath } from './../core/config.js'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, posix } from 'node:path'
 import { findGlobImports, globToRegExp } from './glob-imports.js'
@@ -80,6 +80,10 @@ function scanSnapshot({ root, snap, project, config, knip, pluginNames, run }) {
   const sources = snap.list(config.sourceRoots).filter(byExt)
   const testFiles = new Set(snap.list(globs(config.testEntries)))
   const ignored = new Set(snap.list(globs(config.scanIgnore)))
+  const deprecatedFiles = config.scanDeprecated
+    ? new Set()
+    : new Set(sources.filter((f) => isQuarantinedPath(f, config)))
+  const activeSources = deprecatedFiles.size > 0 ? sources.filter((f) => !deprecatedFiles.has(f)) : sources
   const others = externalFiles({
     all: snap.list(globs(EXTERNAL_EXTENSIONS.map((e) => `**/*${e}`))),
     sourceRoots: config.sourceRoots,
@@ -112,7 +116,7 @@ function scanSnapshot({ root, snap, project, config, knip, pluginNames, run }) {
   }
 
   // 2. import.meta.glob → 入口
-  const contents = sources.map((path) => ({ path, content: readFileSync(join(snap.dir, path), 'utf8') }))
+  const contents = activeSources.map((path) => ({ path, content: readFileSync(join(snap.dir, path), 'utf8') }))
   // 源码目录外的代码（构建配置、脚本等）：knip 不分析，但里面的 glob、拼接路径的加载照样会加载源码，一起找。
   // 这些文件当成在用的（看不出它们自己有没有人用，宁可少删）
   const outside = outsideCode({ all: snap.list(['.']), sourceRoots: config.sourceRoots, extensions: config.extensions, exclude: (f) => testFiles.has(f) })
@@ -162,11 +166,15 @@ function scanSnapshot({ root, snap, project, config, knip, pluginNames, run }) {
   }
   const stillUnused = new Set(withTests?.unusedFiles ?? [])
 
-  const skipped = { test: 0, ignored: 0, outside: [] }
+  const skipped = { test: 0, ignored: 0, deprecated: 0, outside: [] }
   const files = []
   for (const file of main.unusedFiles) {
     if (testFiles.has(file)) {
       skipped.test++
+      continue
+    }
+    if (deprecatedFiles.has(file)) {
+      skipped.deprecated++
       continue
     }
     if (ignored.has(file)) {
@@ -303,6 +311,7 @@ function scanSnapshot({ root, snap, project, config, knip, pluginNames, run }) {
         testOnly: files.filter((f) => f.evidence[0].rule === SCAN_RULES.testOnly).length,
         skippedTests: skipped.test,
         skippedIgnored: skipped.ignored,
+        skippedDeprecated: skipped.deprecated,
         byStatus
       },
       dynamicLoads: allLoads.length,

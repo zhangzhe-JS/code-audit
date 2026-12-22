@@ -21,7 +21,10 @@
     "audit": "node bin/code-audit.js run --only all",
     "audit:api": "node bin/code-audit.js run --only api",
     "audit:files": "node bin/code-audit.js run --only files",
-    "audit:exports": "node bin/code-audit.js run --only exports"
+    "audit:exports": "node bin/code-audit.js run --only exports",
+    "verify": "node bin/code-audit.js verify",
+    "quarantine": "node bin/code-audit.js quarantine",
+    "restore": "node bin/code-audit.js restore"
   },
   "keywords": [],
   "author": "",

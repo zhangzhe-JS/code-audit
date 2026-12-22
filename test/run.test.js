@@ -300,3 +300,71 @@ test('code-audit run：多项目并发（worker_threads）+ 同项目复用 knip
   await runQuery(['--dir', cacheDir, '--api', 'GET /a/live', '--json'])
   assert.equal(process.exitCode, 0)
 })
+
+test('code-audit run：--skip-deprecated 与 --include-deprecated 在三维度生效并区分缓存', async (t) => {
+  const repo = createRepo()
+  const work = mkdtempSync(join(tmpdir(), 'code-audit-run-deprecated-'))
+  t.after(() => {
+    repo.cleanup()
+    rmSync(work, { recursive: true, force: true })
+  })
+
+  repo.write('package.json', JSON.stringify({ name: 'dep-app' }))
+  repo.write('src/main.js', "import { liveApi } from './api.js'\nliveApi()\n")
+  repo.write('src/api.js', "export const liveApi = () => request('/api/live')\nexport const unusedExport = 1\n")
+  repo.write('src/unused.js', 'export const normalDead = 1\n')
+  repo.write('src/utils/_deprecated/old.js', "export const oldApi = () => request('/api/deprecated-old')\n")
+  repo.commit('init with deprecated')
+
+  const profilePath = join(work, 'dep.profile.js')
+  writeFileSync(profilePath, `export default {
+    entries: ['src/main.js'],
+    aliases: {},
+    api: { version: 1, calls: [{ call: 'request(url)', method: 'GET' }], prefixes: ['/api'] }
+  }\n`)
+
+  const cacheDir = join(work, 'cache')
+  const wsPath = join(work, 'workspace.js')
+  writeFileSync(wsPath, `export default {
+    projects: [
+      { name: 'dep-app', root: ${JSON.stringify(repo.root)}, profile: ${JSON.stringify(profilePath)} }
+    ],
+    cacheDir: ${JSON.stringify(cacheDir)},
+    outDir: ${JSON.stringify(work)},
+    history: false
+  }\n`)
+
+  // 1. 默认（包含 _deprecated）：files 和 api 都会看到 _deprecated/old.js
+  const outWith = join(work, 'out-with')
+  process.exitCode = 0
+  await run(['--config', wsPath, '--only', 'all', '--out', outWith])
+  assert.equal(process.exitCode, 0)
+  const filesWith = JSON.parse(readFileSync(join(cacheDir, 'dep-app.files.json'), 'utf8'))
+  const apiWith = JSON.parse(readFileSync(join(cacheDir, 'dep-app.json'), 'utf8'))
+  assert.equal(filesWith.scanDeprecated, true)
+  assert.ok(filesWith.items.some((i) => i.target === 'src/utils/_deprecated/old.js'))
+  assert.ok(apiWith.endpoints.some((e) => e.path === '/deprecated-old'))
+
+  // 2. --skip-deprecated：自动失效旧缓存并重扫，files 和 api 都不再包含 _deprecated/old.js，且不会误报 unknown
+  const outSkip = join(work, 'out-skip')
+  process.exitCode = 0
+  await run(['--config', wsPath, '--only', 'all', '--skip-deprecated', '--out', outSkip])
+  assert.equal(process.exitCode, 0)
+  const filesSkip = JSON.parse(readFileSync(join(cacheDir, 'dep-app.files.json'), 'utf8'))
+  const apiSkip = JSON.parse(readFileSync(join(cacheDir, 'dep-app.json'), 'utf8'))
+  assert.equal(filesSkip.scanDeprecated, false)
+  assert.ok(filesSkip.items.some((i) => i.target === 'src/unused.js'))
+  assert.ok(!filesSkip.items.some((i) => i.target === 'src/utils/_deprecated/old.js'))
+  assert.ok(apiSkip.endpoints.some((e) => e.path === '/live'))
+  assert.ok(!apiSkip.endpoints.some((e) => e.path === '/deprecated-old'))
+  assert.equal(apiSkip.endpoints.filter((e) => e.status === 'unknown').length, 0)
+
+  // 3. --include-deprecated：切回扫描 _deprecated（同样自动失效缓存）
+  const outInclude = join(work, 'out-include')
+  process.exitCode = 0
+  await run(['--config', wsPath, '--only', 'files,api', '--include-deprecated', '--out', outInclude])
+  assert.equal(process.exitCode, 0)
+  const filesInc = JSON.parse(readFileSync(join(cacheDir, 'dep-app.files.json'), 'utf8'))
+  assert.equal(filesInc.scanDeprecated, true)
+  assert.ok(filesInc.items.some((i) => i.target === 'src/utils/_deprecated/old.js'))
+})

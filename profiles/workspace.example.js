@@ -54,5 +54,9 @@ export default {
   outDir: 'reports/api-head',
 
   // 是否查 git 历史（默认 true）
-  history: true
+  history: true,
+
+  // 是否扫描已隔离目录（默认 _deprecated）中的文件（可选；不写则沿用各项目 profile 的 scanDeprecated，默认 true）
+  // 设为 false 时文件/导出/接口三维度统一跳过 _deprecated；也可在命令行用 --skip-deprecated / --include-deprecated 临时覆盖
+  // scanDeprecated: false
 }

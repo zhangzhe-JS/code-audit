@@ -12,6 +12,7 @@ const commands = {
     verify: { desc: '在临时目录里实删候选，和构建 / 测试的基线比较', load: () => import('../src/commands/verify.js') },
     report: { desc: '从 JSON 生成报告', load: () => import('../src/commands/report.js') },
     quarantine: { desc: '隔离：移进 _deprecated，加头注释（--apply 只改工作区，不提交）', load: () => import('../src/commands/quarantine.js') },
+    restore: { desc: '恢复：把 _deprecated 里的文件放回原位置，去头注释、更新 README（--apply 只改工作区）', load: () => import('../src/commands/restore.js') },
     api: { desc: '接口维度：列出每个接口（方法 + 路径）在不在用，输出覆盖报告', load: () => import('../src/commands/api.js') },
     'api-report': { desc: '合并多个项目的接口结果，给出 A 可删 / B 需审核 / C 保留或高风险，输出 Markdown 和 CSV', load: () => import('../src/commands/api-report.js') },
     exports: { desc: '导出维度：没人用的导出，判定只去掉 export / 删掉声明等，可查历史', load: () => import('../src/commands/exports.js') },

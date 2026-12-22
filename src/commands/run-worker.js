@@ -9,7 +9,7 @@
 import { existsSync, mkdirSync, unlinkSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { isMainThread, parentPort, workerData } from 'node:worker_threads'
-import { loadProfile } from '../core/config.js'
+import { loadProfile, withScanDeprecated } from '../core/config.js'
 import { readJson, writeDirSafely, writeFileSafely } from '../core/output.js'
 import { timingKey } from '../core/progress.js'
 import { scan as scanFiles } from '../collect/scan.js'
@@ -61,8 +61,8 @@ function runSharedFileScan({ root, project, config, rev }) {
  * @param {(event: object) => void} emit
  */
 export async function executeProjectTasks(payload, emit) {
-  const { project: p, items, outDir, multiTask, wantHistory } = payload
-  const config = await loadProfile(p.profile)
+  const { project: p, items, outDir, multiTask, wantHistory, scanDeprecated } = payload
+  const config = withScanDeprecated(await loadProfile(p.profile), scanDeprecated)
 
   let sharedScan = null
   const getSharedScan = (task) => {
@@ -106,7 +106,7 @@ export async function executeProjectTasks(payload, emit) {
           history: wantHistory,
           progress: (done, total) => emit({ type: 'progress', project: p.name, task, label: '查 git 历史', done, total, startedAt: historyStart })
         })
-        writeCacheFile(cacheFile, report)
+        writeCacheFile(cacheFile, { ...report, scanDeprecated: config.scanDeprecated })
         const elapsed = Date.now() - stepStart
         newTimings[timingKey(task, p.name)] = { durationMs: elapsed, updatedAt: new Date().toISOString() }
       }
@@ -134,7 +134,7 @@ export async function executeProjectTasks(payload, emit) {
             progress: (done, total) => emit({ type: 'progress', project: p.name, task, label: '查 git 历史', done, total, startedAt: historyStart })
           })
         }
-        writeCacheFile(cacheFile, res)
+        writeCacheFile(cacheFile, { ...res, scanDeprecated: config.scanDeprecated })
         const elapsed = Date.now() - stepStart
         newTimings[timingKey(task, p.name)] = { durationMs: elapsed, updatedAt: new Date().toISOString() }
       }
@@ -164,7 +164,7 @@ export async function executeProjectTasks(payload, emit) {
             progress: (done, total) => emit({ type: 'progress', project: p.name, task, label: '查 git 历史', done, total, startedAt: historyStart })
           })
         }
-        writeCacheFile(cacheFile, res)
+        writeCacheFile(cacheFile, { ...res, scanDeprecated: config.scanDeprecated })
         const elapsed = Date.now() - stepStart
         newTimings[timingKey(task, p.name)] = { durationMs: elapsed, updatedAt: new Date().toISOString() }
       }

@@ -15,7 +15,7 @@
 import { readFileSync } from 'node:fs'
 import { SFC_EXTENSIONS } from '../collect/source-text.js'
 import { join } from 'node:path'
-import { DEFAULT_CONFIG } from '../core/config.js'
+import { DEFAULT_CONFIG, isQuarantinedPath } from '../core/config.js'
 import { TOOL } from '../core/tool.js'
 import { scan as scanFiles } from '../collect/scan.js'
 import { findKnip, runKnip } from '../collect/knip.js'
@@ -77,6 +77,7 @@ export function scanApi({ root, project, config = DEFAULT_CONFIG, rev = 'HEAD', 
   const candidateOf = new Map(files.candidates.files.map((f) => [f.file, f]))
   const unreachable = new Map([...candidateOf])
   for (const file of unusedRuns) {
+    if (!config.scanDeprecated && isQuarantinedPath(file, config)) continue
     if (!unreachable.has(file)) unreachable.set(file, { file, status: 'unknown', evidence: [{ detail: '从入口走不到，但被 scanIgnore 排除，不能据此判断没人用' }] })
   }
   const unusedExports = lastRun?.unusedExports ?? new Map()
@@ -92,7 +93,12 @@ export function scanApi({ root, project, config = DEFAULT_CONFIG, rev = 'HEAD', 
   try {
     // 测试文件不分析：测试里的地址不是业务在用的接口
     const tests = new Set(snap.list(config.testEntries.map((p) => `:(glob)${p}`)))
-    const sources = snap.list(config.sourceRoots).filter((f) => config.extensions.some((e) => f.endsWith(e)) && !f.endsWith('.d.ts') && !tests.has(f))
+    const sources = snap.list(config.sourceRoots).filter((f) =>
+      config.extensions.some((e) => f.endsWith(e)) &&
+      !f.endsWith('.d.ts') &&
+      !tests.has(f) &&
+      (config.scanDeprecated || !isQuarantinedPath(f, config))
+    )
     // 声明文件：全局组件（components.d.ts 等，只在模板里写标签的组件靠它连上引用方，菜单归属要用）、
     // 自动导入（auto-imports.d.ts：不写 import 直接按名字用的本地函数，knip 看不到这种用法，导出会被当成没人用）
     const declarations = snap.list(config.sourceRoots).filter((f) => f.endsWith('.d.ts'))

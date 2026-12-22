@@ -8,7 +8,7 @@
  */
 import { parseArgs } from 'node:util'
 import { basename, resolve } from 'node:path'
-import { loadProfile } from '../core/config.js'
+import { loadProfile, parseDeprecatedFlag, withScanDeprecated } from '../core/config.js'
 import { assertOutsideRepo, pathExists, writeFileSafely } from '../core/output.js'
 import { scanExports, EXPORT_STATUSES } from '../exports/scan.js'
 import { traceExportsHistory } from '../exports/report.js'
@@ -30,13 +30,15 @@ const USAGE = `用法：code-audit exports --root <仓库> --profile <配置> [�
   --fresh    和 --verify 一起用：不用基线缓存
   --rev      分析哪个提交，默认 HEAD
   --project  写进结果的项目名，默认取仓库目录名
-  --knip     knip 的安装目录；不传时用 code-audit 自己安装的 knip
-  -h, --help 显示帮助`
+  --knip               knip 的安装目录；不传时用 code-audit 自己安装的 knip
+  --skip-deprecated    跳过已隔离目录（quarantine.dirName，默认 _deprecated）中的文件
+  --include-deprecated 扫描已隔离目录中的文件（覆盖 profile 中的 scanDeprecated: false）
+  -h, --help           显示帮助`
 
 export async function run(argv) {
   let values
   try {
-    ;({ values } = parseArgs({ args: argv, options: { root: { type: 'string' }, profile: { type: 'string' }, out: { type: 'string' }, rev: { type: 'string' }, project: { type: 'string' }, knip: { type: 'string' }, history: { type: 'boolean' }, verify: { type: 'boolean' }, fresh: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } } }))
+    ;({ values } = parseArgs({ args: argv, options: { root: { type: 'string' }, profile: { type: 'string' }, out: { type: 'string' }, rev: { type: 'string' }, project: { type: 'string' }, knip: { type: 'string' }, history: { type: 'boolean' }, verify: { type: 'boolean' }, fresh: { type: 'boolean' }, 'skip-deprecated': { type: 'boolean' }, 'include-deprecated': { type: 'boolean' }, help: { type: 'boolean', short: 'h' } } }))
   } catch (e) {
     return fail(`${e.message}\n\n${USAGE}`)
   }
@@ -44,7 +46,7 @@ export async function run(argv) {
   if (!values.profile) return fail(`缺少 --profile\n\n${USAGE}`)
   const root = resolve(values.root ?? '.')
   try {
-    const config = await loadProfile(values.profile)
+    const config = withScanDeprecated(await loadProfile(values.profile), parseDeprecatedFlag(values))
     if (values.out) {
       assertOutsideRepo(values.out, root)
       if (pathExists(values.out)) throw new Error(`输出文件已存在：${resolve(values.out)}（工具不覆盖已有文件，请换一个文件名）`)

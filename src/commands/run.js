@@ -17,7 +17,7 @@ import { basename, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { Worker } from 'node:worker_threads'
-import { loadProfile } from '../core/config.js'
+import { loadProfile, parseDeprecatedFlag, withScanDeprecated } from '../core/config.js'
 import { assertEmptyDir, assertOutsideRepo, pathExists, readJson, writeDirSafely, writeFileSafely } from '../core/output.js'
 import { ensureSafeName, inferRepoName, prepareProjectRepo } from '../core/repo.js'
 import { createReporter, estimateRemainingMs, formatDuration, formatSummaryTable, loadTimings, saveTimings, timingKey } from '../core/progress.js'
@@ -47,9 +47,11 @@ const USAGE = `用法：code-audit run [选项]
   --concurrency  多项目并发数（正整数，默认 min(项目数, CPU 核数, 4)；传 1 表示串行）
   --out          指定输出目录（不传时自动写到 <outDir>/report-<日期>）
   --fresh        忽略缓存，强制重扫所有项目
-  --no-sync      跳过 repo 项目的 git fetch，直接使用本地已缓存的仓库提交
-  --no-history   不查 git 历史（大幅提速，对 files / exports / api 均生效）
-  -h, --help     显示帮助`
+  --no-sync            跳过 repo 项目的 git fetch，直接使用本地已缓存的仓库提交
+  --no-history         不查 git 历史（大幅提速，对 files / exports / api 均生效）
+  --skip-deprecated    跳过已隔离目录（默认 _deprecated）中的文件（覆盖工作区/profile 配置）
+  --include-deprecated 扫描已隔离目录中的文件（覆盖工作区/profile 配置）
+  -h, --help           显示帮助`
 
 export function parseTasks(raw) {
   if (raw === undefined || raw === null) return null
@@ -114,17 +116,25 @@ export async function loadWorkspace(filePath) {
       throw new Error(`projects 中存在重复的项目名：${name}`)
     }
     seenNames.add(name)
+    if (p.scanDeprecated !== undefined && typeof p.scanDeprecated !== 'boolean') {
+      throw new Error(`projects[${i}].scanDeprecated 必须是布尔值（true 或 false）`)
+    }
     return {
       name,
       root: resolvedRoot,
       repo: hasRepo ? p.repo.trim() : undefined,
       branch: typeof p.branch === 'string' && p.branch.trim() !== '' ? p.branch.trim() : undefined,
       profile: resolve(p.profile),
-      rev: typeof p.rev === 'string' && p.rev.trim() !== '' ? p.rev.trim() : undefined
+      rev: typeof p.rev === 'string' && p.rev.trim() !== '' ? p.rev.trim() : undefined,
+      scanDeprecated: p.scanDeprecated
     }
   })
 
   const tasks = ws.tasks !== undefined ? parseTasks(ws.tasks) : ['api']
+
+  if (ws.scanDeprecated !== undefined && typeof ws.scanDeprecated !== 'boolean') {
+    throw new Error('工作区配置的 scanDeprecated 必须是布尔值（true 或 false）')
+  }
 
   return {
     projects,
@@ -136,29 +146,63 @@ export async function loadWorkspace(filePath) {
     prefixes: Array.isArray(ws.prefixes) ? ws.prefixes : [],
     outDir: resolve(ws.outDir ?? 'reports/api-head'),
     history: ws.history !== false,
-    sync: ws.sync !== false
+    sync: ws.sync !== false,
+    scanDeprecated: ws.scanDeprecated
   }
 }
 
-function canReuseApiCache(cached, { rev, rulesVersion, wantHistory }) {
+/**
+ * 从工作区配置（默认 profiles/workspace.js）按项目名解析本地项目路径与缓存文件路径，
+ * 供 verify / quarantine / restore 等命令通过 --project 简短调用。
+ */
+export async function resolveWorkspaceProject({ configPath, projectName } = {}) {
+  const ws = await loadWorkspace(configPath ?? DEFAULT_CONFIG_PATH)
+  let p
+  if (projectName) {
+    p = ws.projects.find((item) => item.name === projectName)
+    if (!p) {
+      throw new Error(`工作区配置里找不到项目：${projectName}（可用项目：${ws.projects.map((x) => x.name).join('、')}）`)
+    }
+  } else if (ws.projects.length === 1) {
+    p = ws.projects[0]
+  } else {
+    throw new Error(`工作区配置里有多个项目，请用 --project 指定一个（可用项目：${ws.projects.map((x) => x.name).join('、')}）`)
+  }
+  if (!p.root) {
+    throw new Error(`项目 ${p.name} 配置的是远程 repo，不是本地路径（root）；请使用本地仓库路径或在配置里改用 root`)
+  }
+  return {
+    name: p.name,
+    root: p.root,
+    profile: p.profile,
+    cacheDir: ws.cacheDir,
+    filesJson: resolve(ws.cacheDir, `${p.name}.files.json`),
+    verifiedJson: resolve(ws.cacheDir, `${p.name}.verified.json`)
+  }
+}
+
+function canReuseApiCache(cached, { rev, rulesVersion, wantHistory, scanDeprecated }) {
   if (!cached || cached.kind !== 'api') return false
   if (cached.project?.rev !== rev) return false
   if (cached.rules?.version !== rulesVersion) return false
   if (wantHistory && cached.historyTraced !== true) return false
+  if ((cached.scanDeprecated ?? true) !== scanDeprecated) return false
   return true
 }
 
-function canReuseExportsCache(cached, { rev, wantHistory }) {
+function canReuseExportsCache(cached, { rev, wantHistory, scanDeprecated }) {
   if (!cached || cached.kind !== 'exports') return false
   if (cached.project?.rev !== rev) return false
   if (wantHistory && cached.historyTraced !== true) return false
+  if ((cached.scanDeprecated ?? true) !== scanDeprecated) return false
   return true
 }
 
-function canReuseFilesCache(cached, { rev, wantHistory }) {
+function canReuseFilesCache(cached, { rev, wantHistory, scanDeprecated }) {
   if (!cached || !Array.isArray(cached.items)) return false
   if (cached.project?.rev !== rev) return false
   if (wantHistory && cached.items.some((item) => item.history === null)) return false
+  if ((cached.scanDeprecated ?? true) !== scanDeprecated) return false
   return true
 }
 
@@ -247,6 +291,8 @@ export async function run(argv) {
         fresh: { type: 'boolean' },
         'no-sync': { type: 'boolean' },
         'no-history': { type: 'boolean' },
+        'skip-deprecated': { type: 'boolean' },
+        'include-deprecated': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' }
       }
     }))
@@ -264,6 +310,7 @@ export async function run(argv) {
     const explicitApiOnly = values.only !== undefined && !values.only.split(',').map((s) => s.trim()).includes('all') && tasks.includes('api')
     const wantHistory = values['no-history'] ? false : ws.history
     const wantSync = values['no-sync'] ? false : ws.sync
+    const cliScanDeprecated = parseDeprecatedFlag(values)
     const outDir = values.out ? resolve(values.out) : defaultOutDir(ws.outDir)
 
     let projects = ws.projects
@@ -291,7 +338,9 @@ export async function run(argv) {
       })
       assertOutsideRepo(ws.cacheDir, repoInfo.root)
       assertOutsideRepo(outDir, repoInfo.root)
-      const config = await loadProfile(p.profile)
+      const rawConfig = await loadProfile(p.profile)
+      const effectiveScanDeprecated = cliScanDeprecated ?? p.scanDeprecated ?? ws.scanDeprecated ?? rawConfig.scanDeprecated
+      const config = withScanDeprecated(rawConfig, effectiveScanDeprecated)
       prepared.push({ ...p, root: repoInfo.root, rev: repoInfo.rev, source: repoInfo.source, config })
     }
 
@@ -327,9 +376,10 @@ export async function run(argv) {
           : resolve(ws.cacheDir, `${p.name}.${task}.json`)
         let hit = false
         if (!values.fresh) {
-          if (task === 'files') hit = tryReadCache(cacheFile, (c) => canReuseFilesCache(c, { rev: p.rev, wantHistory })) !== null
-          else if (task === 'exports') hit = tryReadCache(cacheFile, (c) => canReuseExportsCache(c, { rev: p.rev, wantHistory })) !== null
-          else if (task === 'api') hit = tryReadCache(cacheFile, (c) => canReuseApiCache(c, { rev: p.rev, rulesVersion: p.config.api?.version, wantHistory })) !== null
+          const scanDeprecated = p.config.scanDeprecated
+          if (task === 'files') hit = tryReadCache(cacheFile, (c) => canReuseFilesCache(c, { rev: p.rev, wantHistory, scanDeprecated })) !== null
+          else if (task === 'exports') hit = tryReadCache(cacheFile, (c) => canReuseExportsCache(c, { rev: p.rev, wantHistory, scanDeprecated })) !== null
+          else if (task === 'api') hit = tryReadCache(cacheFile, (c) => canReuseApiCache(c, { rev: p.rev, rulesVersion: p.config.api?.version, wantHistory, scanDeprecated })) !== null
         }
         if (hit) {
           cachedCount++
@@ -360,7 +410,8 @@ export async function run(argv) {
         needsScan: pNeedsScan,
         outDir,
         multiTask,
-        wantHistory
+        wantHistory,
+        scanDeprecated: p.config.scanDeprecated
       })
     }
 
@@ -439,7 +490,8 @@ export async function run(argv) {
         items: job.items,
         outDir: job.outDir,
         multiTask: job.multiTask,
-        wantHistory: job.wantHistory
+        wantHistory: job.wantHistory,
+        scanDeprecated: job.scanDeprecated
       }
       if (useWorkers && job.needsScan) {
         return runInWorker(payload, handleEvent)

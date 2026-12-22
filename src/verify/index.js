@@ -9,14 +9,16 @@
  *   要删的就不删了：这类文件删了多半构建失败，提前拿掉就不用走对半查找
  * - 基线有缓存就复用（cache.js）：重跑时省掉一遍构建和测试
  */
-import { readFileSync, existsSync, realpathSync } from 'node:fs'
-import { join } from 'node:path'
+import { readFileSync, existsSync, realpathSync, mkdirSync, renameSync, rmSync } from 'node:fs'
+import { dirname, join, posix } from 'node:path'
 import { createWorkspace } from './workspace.js'
 import { prepareBaseline, runSteps } from './baseline.js'
+import { collectModules, workDirsOf } from './bundlers/index.js'
 import { runCommand } from './run-command.js'
 import { compare, failures, passedCount } from './signals.js'
 import { locate } from './locate.js'
 import { searchDeletions } from './search.js'
+import { isQuarantinedPath } from '../core/config.js'
 import { validate } from '../core/schema.js'
 import { inspectEnvironment } from './environment.js'
 
@@ -167,6 +169,43 @@ export async function verifyReport({ data, root, config, log = () => {}, maxRoun
       }
     }
 
+    // 隔离前黑盒产物模块 Diff：在临时目录模拟移入 _deprecated 后再跑一次构建，对比基线模块集
+    let blackboxDiff = null
+    let blackboxBlocked = 0
+    if (!finalFailed && search.good.length > 0 && config.verify.build && base.modules && base.bundlerEnv) {
+      const goodFiles = search.good.flat()
+      blackboxDiff = await runQuarantineBlackboxCheck({ ws, base, config, goodFiles, run, log })
+      result.verification.blackboxDiff = blackboxDiff
+
+      if (blackboxDiff.leakedDeprecated.length > 0) {
+        const leakedOriginals = new Set(blackboxDiff.leakedOriginals)
+        for (const orig of leakedOriginals) {
+          const item = byFile.get(orig)
+          if (!item) continue
+          item.status = 'unknown'
+          if (item.verify) item.verify.passed = false
+          item.evidence.push({
+            rule: 'blackbox-deprecated-leak',
+            detail: `模拟移入 ${config.quarantine.dirName} 后被打包器（${config.verify.bundler}）反扫加载，存在宽泛 glob 等风险，不隔离`
+          })
+          blackboxBlocked++
+        }
+      }
+      if (!blackboxDiff.buildOk || blackboxDiff.missingModules.length > 0) {
+        const reason = !blackboxDiff.buildOk
+          ? '模拟移入隔离目录后构建失败'
+          : `模拟移入隔离目录后基线模块缺失 ${blackboxDiff.missingModules.length} 个（${blackboxDiff.missingModules.slice(0, 5).join('、')}）`
+        for (const f of goodFiles) {
+          const item = byFile.get(f)
+          if (!item || item.status === 'unknown') continue
+          item.status = 'unknown'
+          if (item.verify) item.verify.passed = false
+          item.evidence.push({ rule: 'blackbox-diff-failed', detail: `${reason}，需人工核对，暂不隔离` })
+          blackboxBlocked++
+        }
+      }
+    }
+
     const errs = validate(result)
     if (errs.length > 0) throw new Error(`生成的数据不符合格式（工具内部错误）：\n- ${errs.join('\n- ')}`)
     const count = (units) => units.reduce((n, u) => n + u.length, 0)
@@ -178,12 +217,13 @@ export async function verifyReport({ data, root, config, log = () => {}, maxRoun
         contradicted: contradicted.map((i) => i.target),
         bundlerDropped: base.bundlerDropped,
         baselineCachedAt: base.cachedAt,
-        passed: finalFailed ? 0 : count(search.good),
-        failed: count(search.bad.map((b) => b.unit)) + (finalFailed ? count(search.good) : 0),
+        passed: finalFailed ? 0 : Math.max(0, count(search.good) - blackboxBlocked),
+        failed: count(search.bad.map((b) => b.unit)) + (finalFailed ? count(search.good) : 0) + blackboxBlocked,
         unverified: count(search.unverified),
         rounds: search.rounds,
         bad: search.bad.map((b) => ({ files: b.unit, problems: b.cmp.problems })),
-        newWarnings: search.final?.build.newWarnings ?? []
+        newWarnings: search.final?.build.newWarnings ?? [],
+        blackboxDiff
       }
     }
   } finally {
@@ -218,4 +258,80 @@ function failureDetail(cmp, unit) {
   const related = cmp.newLines.filter((l) => /error|fail|cannot|could not|not found|unresolved|无法|失败/i.test(l)).slice(0, 3)
   const group = unit.length > 1 ? `（和 ${unit.length - 1} 个互相引用的文件一起删）` : ''
   return `实际删掉后${group}：${cmp.problems.join('、')}${related.length ? `。报错：${related.join(' | ')}` : ''}`
+}
+
+/**
+ * 隔离前黑盒产物模块 Diff：
+ * 在临时目录中把通过实删验证的文件模拟移入隔离目录（_deprecated），重跑全部 build 变体，
+ * 用打包器真实加载的模块集合与基线模块集合做 diff：
+ * - missingModules：基线存在、隔离后消失的业务模块 → 可能误隔离
+ * - leakedDeprecated：模拟移入 _deprecated 后反而被打包器反扫加载的模块 → 宽泛 glob 风险
+ */
+export async function runQuarantineBlackboxCheck({ ws, base, config, goodFiles, run, log }) {
+  log(`\n黑盒产物模块 Diff（模拟移入 ${config.quarantine.dirName} 后重跑构建，对比基线模块集）…`)
+  ws.setRemoved(new Set())
+
+  const q = config.quarantine
+  const central = q.layout === 'central'
+  const centralDir = central ? (q.dir ?? `${config.sourceRoots[0]}/${q.dirName}`) : null
+  const centralBase = central ? (q.base ?? config.sourceRoots[0]) : null
+  const toOf = (file) =>
+    central ? posix.join(centralDir, posix.relative(centralBase, file)) : posix.join(posix.dirname(file), q.dirName, posix.basename(file))
+
+  const movedToOrigin = new Map()
+  const movedPairs = []
+  for (const from of goodFiles) {
+    if (isQuarantinedPath(from, config)) continue
+    if (central && !from.startsWith(`${centralBase}/`)) continue
+    const to = toOf(from)
+    const srcAbs = join(ws.dir, from)
+    const dstAbs = join(ws.dir, to)
+    if (!existsSync(srcAbs) || existsSync(dstAbs)) continue
+    mkdirSync(dirname(dstAbs), { recursive: true })
+    renameSync(srcAbs, dstAbs)
+    movedToOrigin.set(to, from)
+    movedPairs.push([srcAbs, dstAbs])
+  }
+
+  try {
+    rmSync(base.bundlerOutDir, { recursive: true, force: true })
+    const res = await runSteps({
+      cwd: ws.dir,
+      verify: { ...config.verify, test: null },
+      run,
+      env: base.bundlerEnv,
+      log
+    })
+    const buildOk = Boolean(res.build?.ok)
+    const after = collectModules(base.bundlerOutDir, workDirsOf(ws.dir))
+    const missingModules = buildOk && after.builds > 0 ? [...base.modules].filter((m) => !after.files.has(m)).sort() : []
+    const leakedDeprecated = buildOk && after.builds > 0
+      ? [...after.files].filter((m) => movedToOrigin.has(m) || (isQuarantinedPath(m, config) && !base.modules.has(m))).sort()
+      : []
+    const leakedOriginals = leakedDeprecated.map((m) => movedToOrigin.get(m)).filter(Boolean)
+    const passed = buildOk && missingModules.length === 0 && leakedDeprecated.length === 0
+
+    if (passed) {
+      log(`  黑盒 Diff 通过：基线 ${base.modules.size} 个模块，模拟隔离后 ${after.files.size} 个模块，无业务模块缺失，无 ${q.dirName} 反扫渗入`)
+    } else {
+      if (!buildOk) log('  黑盒 Diff 失败：模拟移入隔离目录后构建报错')
+      if (missingModules.length > 0) log(`  黑盒 Diff 告警：${missingModules.length} 个基线模块消失（${missingModules.slice(0, 5).join('、')}）`)
+      if (leakedDeprecated.length > 0) log(`  黑盒 Diff 拦截：${leakedDeprecated.length} 个隔离文件被反扫进构建（${leakedDeprecated.slice(0, 5).join('、')}），已自动改判 unknown 不隔离`)
+    }
+
+    return {
+      builds: after.builds,
+      buildOk,
+      baselineModules: base.modules.size,
+      afterModules: after.files.size,
+      missingModules,
+      leakedDeprecated,
+      leakedOriginals,
+      passed
+    }
+  } finally {
+    for (const [srcAbs, dstAbs] of movedPairs.reverse()) {
+      if (existsSync(dstAbs) && !existsSync(srcAbs)) renameSync(dstAbs, srcAbs)
+    }
+  }
 }

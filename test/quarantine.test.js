@@ -412,3 +412,35 @@ test('applyPlan：撤回时没被 git 跟踪的 README 写回原内容，不会�
   assert.equal(readFileSync(own, 'utf8'), '# 人工写的说明\n')
   assert.equal(repo.run(['status', '--porcelain', '--untracked-files=all']), '?? src/utils/chart/_deprecated/README.md')
 })
+
+test('buildPlan：{readme} 占位符按各自隔离目录动态替换，并检测 Sonar / 交付排除 / 局部 .eslintignore 缺口', (t) => {
+  const repo = projectRepo()
+  t.after(() => repo.cleanup())
+  repo.write('.eslintignore', 'src/utils/_deprecated\n')
+  repo.write('sonar-project.properties', 'sonar.exclusions=node_modules/**\n')
+  repo.write('.deliver-source-exclude', 'node_modules/\n')
+  repo.commit('add engineering configs')
+
+  const cfg = resolveConfig({
+    aliases: { '@': 'src' },
+    headerFooter: ['请更新 {readme}（目录 {dir}）']
+  })
+  const plan = planFor(repo, dataFor(repo), cfg)
+
+  const byFrom = new Map(plan.moves.map((m) => [m.from, m]))
+  assert.match(byFrom.get('src/other/x.js').header, /请更新 src\/other\/_deprecated\/README\.md（目录 src\/other\/_deprecated）/)
+  assert.match(byFrom.get('src/utils/chart/Area.js').header, /请更新 src\/utils\/chart\/_deprecated\/README\.md（目录 src\/utils\/chart\/_deprecated）/)
+
+  const hintsText = plan.lintHints.join('\n')
+  assert.match(hintsText, /\.eslintignore 目前仅排除了局部 _deprecated 目录/)
+  assert.match(hintsText, /sonar-project\.properties 的 sonar\.exclusions 未排除隔离区/)
+  assert.match(hintsText, /\.deliver-source-exclude 未排除隔离区/)
+
+  // 全部补齐全局排除后不再重复告警
+  repo.write('.eslintignore', '**/_deprecated\n')
+  repo.write('sonar-project.properties', 'sonar.exclusions=node_modules/**,**/_deprecated/**\n')
+  repo.write('.deliver-source-exclude', 'node_modules/\n**/_deprecated/\n')
+  repo.commit('fix engineering configs')
+  const planFixed = planFor(repo, dataFor(repo), cfg)
+  assert.equal(planFixed.lintHints.length, 0)
+})

@@ -46,6 +46,7 @@ export const TABLE_COLUMNS = Object.freeze(['target', 'origin', 'status', 'intro
  * @property {Record<string, string>} aliases scan 用：路径别名 → 相对仓库根目录的目录，如 { "@": "src" }
  *                                   （对应构建配置里的 resolve.alias）
  * @property {string[]} scanIgnore   scan 用：不列为候选的文件（glob），如 mock、构建脚本
+ * @property {boolean} scanDeprecated 是否扫描已隔离目录（quarantine.dirName，默认 _deprecated）中的文件；默认 true，设为 false 时文件/导出/接口三个维度统一跳过
  * @property {{from: string, expr: string, reason: string}[]} reviewedDynamicLoads scan 用：人工确认过、
  *                                   不会加载本地源码的动态加载（如加载 CDN 上的脚本）。
  *                                   from 是写加载的文件，expr 照抄 scan 输出里的写法（写 * 表示这个文件里的所有动态加载），
@@ -78,7 +79,7 @@ export const TABLE_COLUMNS = Object.freeze(['target', 'origin', 'status', 'intro
 
 /**
  * @typedef {object} VerifyConfig
- * @property {string|null} build  构建命令，如 "npm run build"；必须能无人值守跑完（不能停下来等人输入）
+ * @property {string|string[]|null} build  构建命令，如 "npm run build"，或多客户/多环境变体数组 ["pnpm build:ci", "pnpm build:client-a"]；必须能无人值守跑完（不能停下来等人输入）
  * @property {string|null} test   测试命令，如 "npm test"；不写就不跑测试
  * @property {number} timeoutSeconds 每条命令最多跑多久，超时算失败
  * @property {string|null} bundler 打包器证据（取值见 src/verify/bundlers/ 里登记的适配器，目前有 vite、webpack、vue-cli）：
@@ -129,6 +130,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   // 别名没有默认值：@ 指向哪里各项目不同，猜错了引用会解析不到
   aliases: Object.freeze({}),
   scanIgnore: Object.freeze([]),
+  // 是否扫描已隔离目录（默认 _deprecated）中的文件；默认 true（保持兼容），设为 false 时三维度统一跳过
+  scanDeprecated: true,
   // 动态加载默认都不放过：人工确认过的才写进来
   reviewedDynamicLoads: Object.freeze([]),
   // verify 的命令没有默认值；超时默认 30 分钟（构建前还可能跑 lint）
@@ -217,6 +220,9 @@ export function resolveConfig(overrides = {}) {
       errors.push(`${key} 必须是相对仓库根目录的路径或 glob 组成的数组，如 ["src/main.js"]，不能以 / 开头，不能含 ..`)
     }
   }
+  if (typeof config.scanDeprecated !== 'boolean') {
+    errors.push('scanDeprecated 必须是布尔值（true 或 false）')
+  }
   if (!isPlainObject(config.aliases)) {
     errors.push('aliases 必须是对象，如 { "@": "src" }')
   } else {
@@ -246,9 +252,19 @@ export function resolveConfig(overrides = {}) {
   for (const k of Object.keys(config.verify)) {
     if (!VERIFY_KEYS.includes(k)) errors.push(`verify 里不认识的字段：${k}（可用的字段：${VERIFY_KEYS.join('、')}）`)
   }
-  for (const k of ['build', 'test']) {
-    const v = config.verify[k]
-    if (v !== null && (typeof v !== 'string' || v.trim() === '')) errors.push(`verify.${k} 必须是命令字符串，如 "npm run ${k}"；不跑就不要写`)
+  const bv = config.verify.build
+  if (bv !== null) {
+    if (Array.isArray(bv)) {
+      if (bv.length === 0 || !bv.every((c) => typeof c === 'string' && c.trim() !== '')) {
+        errors.push('verify.build 写数组时必须是非空的命令字符串数组，如 ["npm run build:a", "npm run build:b"]')
+      }
+    } else if (typeof bv !== 'string' || bv.trim() === '') {
+      errors.push('verify.build 必须是命令字符串或命令字符串数组，如 "npm run build"；不跑就不要写')
+    }
+  }
+  const tv = config.verify.test
+  if (tv !== null && (typeof tv !== 'string' || tv.trim() === '')) {
+    errors.push('verify.test 必须是命令字符串，如 "npm test"；不跑就不要写')
   }
   if (!Number.isInteger(config.verify.timeoutSeconds) || config.verify.timeoutSeconds < 10) {
     errors.push(`verify.timeoutSeconds 必须是不小于 10 的整数（秒）：${config.verify.timeoutSeconds}`)
@@ -330,6 +346,7 @@ export function resolveConfig(overrides = {}) {
     reviewedDynamicLoads: Object.freeze(config.reviewedDynamicLoads.map((r) => Object.freeze({ ...r }))),
     verify: Object.freeze({
       ...config.verify,
+      build: Array.isArray(config.verify.build) ? Object.freeze([...config.verify.build]) : config.verify.build,
       bundlerConfig: Array.isArray(config.verify.bundlerConfig) ? Object.freeze([...config.verify.bundlerConfig]) : config.verify.bundlerConfig
     }),
     branches: Object.freeze({ ...config.branches, ignore: Object.freeze([...config.branches.ignore]) }),
@@ -359,6 +376,46 @@ function deepFreeze(v) {
     Object.freeze(v)
   }
   return v
+}
+
+/**
+ * 判断文件路径是否位于隔离区（路径中包含 quarantine.dirName 目录段，或位于 central 模式的 quarantine.dir 下）
+ * @param {string} filePath 相对仓库根目录的路径（POSIX / 分隔）
+ * @param {Readonly<Config>} [config]
+ * @returns {boolean}
+ */
+export function isQuarantinedPath(filePath, config = DEFAULT_CONFIG) {
+  const q = config?.quarantine ?? DEFAULT_CONFIG.quarantine
+  if (q.layout === 'central') {
+    const dir = q.dir ?? `${(config?.sourceRoots ?? DEFAULT_CONFIG.sourceRoots)[0]}/${q.dirName}`
+    if (filePath.startsWith(`${dir}/`)) return true
+  }
+  return filePath.split('/').slice(0, -1).includes(q.dirName)
+}
+
+/**
+ * 解析 CLI 上的 --skip-deprecated / --include-deprecated 选项，返回 boolean 或 undefined（未传）
+ * @param {{'skip-deprecated'?: boolean, 'include-deprecated'?: boolean}} values
+ * @returns {boolean|undefined}
+ */
+export function parseDeprecatedFlag(values) {
+  if (values['skip-deprecated'] && values['include-deprecated']) {
+    throw new Error('不能同时指定 --skip-deprecated 和 --include-deprecated')
+  }
+  if (values['skip-deprecated']) return false
+  if (values['include-deprecated']) return true
+  return undefined
+}
+
+/**
+ * 在已有只读 config 上覆盖 scanDeprecated
+ * @param {Readonly<Config>} config
+ * @param {boolean|undefined} scanDeprecated
+ * @returns {Readonly<Config>}
+ */
+export function withScanDeprecated(config, scanDeprecated) {
+  if (scanDeprecated === undefined || config.scanDeprecated === scanDeprecated) return config
+  return Object.freeze({ ...config, scanDeprecated })
 }
 
 /** 提交号显示长度是否合法：太短容易重复，超过 40 位没有意义 */

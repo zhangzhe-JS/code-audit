@@ -5,7 +5,7 @@
  * 标题、结尾提示、状态文案、各文件类型的注释格式都来自配置；代码里不写任何项目的路径和约定
  * 不支持的文件类型（如 .json 不能写注释）直接报错，不生成会破坏文件的内容
  */
-import { extname } from 'node:path'
+import { extname, posix } from 'node:path'
 import { DEFAULT_CONFIG } from '../core/config.js'
 import { formatCommit, escapeComment, escapeHtmlComment, groupTimeline } from './format.js'
 
@@ -16,12 +16,14 @@ export const MAX_FILES_PER_LINE = 3
  * @param {import('../core/schema.js').Item} item 必须已经有 history
  * @param {object} [opts]
  * @param {Readonly<import('../core/config.js').Config>} [opts.config] 项目配置
- * @param {string} [opts.movedAt]  移入隔离区的日期；不传就不显示这一行
- * @param {string} [opts.branch]   移入时所在的分支；只在有 movedAt 时显示
- * @param {number} [opts.maxFiles] 每条引用历史最多列出几个文件
+ * @param {string} [opts.movedAt]       移入隔离区的日期；不传就不显示这一行
+ * @param {string} [opts.branch]        移入时所在的分支；只在有 movedAt 时显示
+ * @param {string} [opts.readmePath]    隔离目录 README 路径，用于替换 headerFooter 中的 {readme}
+ * @param {string} [opts.quarantineDir] 隔离目录路径，用于替换 headerFooter 中的 {dir}
+ * @param {number} [opts.maxFiles]      每条引用历史最多列出几个文件
  * @returns {string} 注释块，格式由文件扩展名决定（见配置 headerStyles），末尾不带换行
  */
-export function renderHeader(item, { config = DEFAULT_CONFIG, movedAt, branch, maxFiles = MAX_FILES_PER_LINE } = {}) {
+export function renderHeader(item, { config = DEFAULT_CONFIG, movedAt, branch, readmePath, quarantineDir, maxFiles = MAX_FILES_PER_LINE } = {}) {
   const h = item.history
   if (!h) throw new Error(`${item.id} 还没有 git 历史，请先运行 history`)
 
@@ -59,8 +61,18 @@ export function renderHeader(item, { config = DEFAULT_CONFIG, movedAt, branch, m
   else if (h.timeline.length === 0) lines.push('  - 从未被引用')
   else lines.push('  - 仍被引用（时间线结束时还有引用方）')
 
+  const q = config.quarantine ?? DEFAULT_CONFIG.quarantine
+  const resolvedDir =
+    quarantineDir ??
+    (q.layout === 'central'
+      ? (q.dir ?? `${config.sourceRoots[0]}/${q.dirName}`)
+      : posix.join(posix.dirname(item.target), q.dirName))
+  const resolvedReadme = readmePath ?? `${resolvedDir}/README.md`
+
   for (const note of item.notes ?? []) lines.push(`⚠️ ${note}`)
-  lines.push(...config.headerFooter)
+  for (const line of config.headerFooter) {
+    lines.push(line.replaceAll('{readme}', resolvedReadme).replaceAll('{dir}', resolvedDir))
+  }
 
   // 每行先把换行换成空格（一行内容只占注释里的一行），再按注释格式转义、加前缀
   const oneLine = lines.map((l) => l.replace(/\r?\n/g, ' '))

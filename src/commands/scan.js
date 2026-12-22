@@ -8,7 +8,7 @@
  */
 import { parseArgs } from 'node:util'
 import { basename, resolve } from 'node:path'
-import { loadProfile } from '../core/config.js'
+import { loadProfile, parseDeprecatedFlag, withScanDeprecated } from '../core/config.js'
 import { assertOutsideRepo, pathExists, writeFileSafely } from '../core/output.js'
 import { scan } from '../collect/scan.js'
 
@@ -26,8 +26,10 @@ const USAGE = `用法：code-audit scan --root <仓库> --profile <配置> [选�
   --out      候选清单写到这个文件；不传就打印出来。不能写在被分析的仓库里，文件不能已存在
   --rev      分析哪个提交，默认 HEAD
   --project  写进候选清单的项目名，默认取仓库目录名
-  --knip     knip 的安装目录；不传时用 code-audit 自己安装的 knip
-  -h, --help 显示帮助`
+  --knip               knip 的安装目录；不传时用 code-audit 自己安装的 knip
+  --skip-deprecated    跳过已隔离目录（quarantine.dirName，默认 _deprecated）中的文件
+  --include-deprecated 扫描已隔离目录中的文件（覆盖 profile 中的 scanDeprecated: false）
+  -h, --help           显示帮助`
 
 export async function run(argv) {
   let values
@@ -41,6 +43,8 @@ export async function run(argv) {
         rev: { type: 'string' },
         project: { type: 'string' },
         knip: { type: 'string' },
+        'skip-deprecated': { type: 'boolean' },
+        'include-deprecated': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' }
       }
     }))
@@ -57,7 +61,7 @@ export async function run(argv) {
 
   const root = resolve(values.root ?? '.')
   try {
-    const config = await loadProfile(values.profile)
+    const config = withScanDeprecated(await loadProfile(values.profile), parseDeprecatedFlag(values))
 
     // 先检查输出位置再开始分析，避免分析完才发现写不进去
     if (values.out) {
@@ -96,6 +100,7 @@ function printSummary(s) {
   console.error(`  列为候选 ${c.candidates} 个（其中只有测试用到 ${c.testOnly} 个）`)
   console.error(`  状态：${Object.entries(c.byStatus).map(([k, v]) => `${k} ${v} 个`).join('，') || '无'}`)
   if (c.skippedTests > 0) console.error(`  跳过测试文件 ${c.skippedTests} 个`)
+  if (c.skippedDeprecated > 0) console.error(`  跳过已隔离目录（_deprecated）文件 ${c.skippedDeprecated} 个`)
   if (c.skippedIgnored > 0) console.error(`  跳过 scanIgnore 匹配的 ${c.skippedIgnored} 个`)
   if (s.outside.length > 0) {
     console.error(`  跳过不在源码目录、或扩展名不在配置里的 ${s.outside.length} 个：`)

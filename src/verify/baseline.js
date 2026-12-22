@@ -25,16 +25,43 @@ export const STEPS = Object.freeze(['build', 'test'])
 export async function runSteps({ cwd, verify, logDir, log = () => {}, run = runCommand, env = undefined }) {
   const results = {}
   for (const step of STEPS) {
-    const command = verify[step]
-    if (!command) continue
-    log(`运行 ${step}：${command}`)
+    const raw = verify[step]
+    if (!raw) continue
+    const commands = Array.isArray(raw) ? raw : [raw]
     const logFile = logDir ? join(logDir, `${step}.log`) : undefined
     if (logDir) mkdirSync(logDir, { recursive: true })
-    const r = await run(command, { cwd, timeoutSeconds: verify.timeoutSeconds, logFile, ...(env ? { env } : {}) })
-    results[step] = r
-    // 替换掉的 run（测试用）可能不写日志：至少把保留下来的输出写进去
-    if (logFile && !existsSync(logFile)) writeFileSync(logFile, r.output)
-    log(`  ${describe(r)}`)
+    if (commands.length === 1) {
+      log(`运行 ${step}：${commands[0]}`)
+      const r = await run(commands[0], { cwd, timeoutSeconds: verify.timeoutSeconds, logFile, ...(env ? { env } : {}) })
+      results[step] = r
+      if (logFile && !existsSync(logFile)) writeFileSync(logFile, r.output)
+      log(`  ${describe(r)}`)
+    } else {
+      const outputs = []
+      const signalsList = []
+      let durationMs = 0
+      let last = null
+      for (let i = 0; i < commands.length; i++) {
+        const cmd = commands[i]
+        const subLog = logDir ? join(logDir, `${step}-${i + 1}.log`) : undefined
+        log(`运行 ${step} [${i + 1}/${commands.length}]：${cmd}`)
+        const r = await run(cmd, { cwd, timeoutSeconds: verify.timeoutSeconds, logFile: subLog, ...(env ? { env } : {}) })
+        durationMs += r.durationMs ?? 0
+        outputs.push(`=== [${step} ${i + 1}/${commands.length}] ${cmd} ===\n${r.output}`)
+        if (r.signals) signalsList.push(r.signals)
+        last = r
+        log(`  ${describe(r)}`)
+        if (!r.ok) break
+      }
+      const merged = {
+        ...last,
+        durationMs,
+        output: outputs.join('\n'),
+        signals: signalsList.join('\n')
+      }
+      results[step] = merged
+      if (logFile) writeFileSync(logFile, merged.output)
+    }
   }
   return results
 }
@@ -120,7 +147,9 @@ export async function prepareBaseline({ root, ws, verify, useCache = true, cache
         builds: hit.builds,
         workDir: hit.workDir,
         cachedAt: hit.createdAt,
-        bundlerDropped: hit.bundlerDropped ?? bundlerDropped
+        bundlerDropped: hit.bundlerDropped ?? bundlerDropped,
+        bundlerEnv: restore && !(hit.bundlerDropped ?? bundlerDropped) ? env : null,
+        bundlerOutDir: outDir
       }
     }
   }
@@ -156,7 +185,17 @@ export async function prepareBaseline({ root, ws, verify, useCache = true, cache
     const savedExports = exports ? Object.fromEntries([...exports].sort().map(([f, e]) => [f, { rendered: [...e.rendered].sort(), removed: [...e.removed].sort() }])) : null
     safely(() => writeBaseline(key, { results, modules: modules ? [...modules].sort() : null, exports: savedExports, builds, workDir: realpathSync(ws.dir), bundlerDropped, wrapper: WRAPPER_VERSION }, cacheDir), log)
   }
-  return { results, modules, exports, builds, workDir: realpathSync(ws.dir), cachedAt: null, bundlerDropped }
+  return {
+    results,
+    modules,
+    exports,
+    builds,
+    workDir: realpathSync(ws.dir),
+    cachedAt: null,
+    bundlerDropped,
+    bundlerEnv: restore && !bundlerDropped ? env : null,
+    bundlerOutDir: outDir
+  }
 }
 
 /** 缓存读写出错（缓存目录没有权限、磁盘满等）：提示一下，当没有缓存 */
