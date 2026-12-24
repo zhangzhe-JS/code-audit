@@ -75,10 +75,11 @@ export function formatConvergeMarkdown(result, { showAll = false } = {}) {
   if (summary.blindSpots.unassignedFiles > Math.max(5, totalFiles * 0.05)) warnings.push(`有 ${summary.blindSpots.unassignedFiles} 个文件没能分进业务模块`)
   if (summary.blindSpots.unresolvedCodeImports > 10) warnings.push(`有 ${summary.blindSpots.unresolvedCodeImports} 处路径没解析出来，建议核对别名配置`)
   if (clippedFeats >= 3) warnings.push(`有 ${clippedFeats} 条大功能提交因改文件超过 ${opts.effectiveMaxFiles} 个被跳过，如想纳入可调大 --max-files`)
+  if (cochange.cleaning.truncatedByMaxCommits) warnings.push(`原始提交数已触达上限（${opts.maxCommits} 条），${opts.days > 0 ? `近 ${opts.days} 天` : '历史'}窗口可能未完整覆盖`)
 
   const selfCheckLine = warnings.length === 0
     ? `✅ **扫描可信**：覆盖 ${coveragePct}% 的代码文件，0 解析报错，结论可直接参考。`
-    : `⚠️ **扫描基本可信（覆盖 ${coveragePct}%，0 解析报错）**，小提示：${warnings.join('；')}。`
+    : `⚠️ **扫描基本可信（覆盖 ${coveragePct}%，${summary.blindSpots.parseErrors} 解析报错）**，小提示：${warnings.join('；')}。`
 
   const topCoupledPairs = evidence.gradedPairs
     .filter((p) => p.grade === 'A' || (p.grade === 'B' && p.crossFeature))
@@ -255,10 +256,10 @@ export function formatConvergeMarkdown(result, { showAll = false } = {}) {
   // 七、这份数据接下来怎么用
   lines.push('## 七、这份数据接下来怎么用？')
   lines.push('')
-  lines.push('1. **做精准重构清单**：优先处理「一」里被多模块借用的文件，以及「二」里标出**双向互引**的模块，投入最小、收益最大。')
-  lines.push('2. **直接喂给编码 AI 做代码精读**：把「一」「三」里的具体文件路径直接交给 Cursor / Antigravity / Claude，让 AI 只读这几个文件判断“能不能安全搬到公共目录 / 能不能合并”。')
-  lines.push('3. **做增量门禁（P1 方向）**：把「二」里已经理清边界的模块写进 CI / MR 检查，防止以后人和 AI 再次跨模块偷调。')
-  lines.push('4. **按月追踪架构健康度**：每月跑一次对比「四」的“平均每次改几个文件”和跨模块引用数，看重构有没有真的把代码改清爽。')
+  lines.push('1. **做精准重构清单**：优先处理「一」里被多模块借用的文件、「二」里结构完全一致的克隆函数，以及「四」里标出**双向互引**的模块，投入最小、收益最大。')
+  lines.push('2. **直接喂给编码 AI 做代码精读**：把「一」「二」「三」「五」里的具体文件路径直接交给 Cursor / Antigravity / Claude，让 AI 只读这几个文件判断“能不能安全搬到公共目录 / 能不能合并简化”。')
+  lines.push('3. **做增量门禁（P1 方向）**：把「四」里已经理清边界的模块写进 CI / MR 检查，防止以后人和 AI 再次跨模块偷调。')
+  lines.push('4. **按月追踪架构健康度**：每月跑一次对比「六」的“平均每次改几个文件”和跨模块引用数，看重构有没有真的把代码改清爽。')
   lines.push('')
 
   // 以下全部折叠为附录，不干扰主阅读

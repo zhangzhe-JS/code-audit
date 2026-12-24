@@ -24,13 +24,20 @@ const SKIP_GENERIC_FN_NAMES = new Set([
 ])
 
 function sfcLang(content) {
-  const m = content.match(/<script\b[^>]*\blang\s*=\s*['"]([^'"]+)['"]/i)
-  if (!m) return 'js'
-  const raw = m[1].toLowerCase()
-  if (raw === 'tsx') return 'tsx'
-  if (raw === 'ts' || raw === 'typescript') return 'ts'
-  if (raw === 'jsx') return 'jsx'
-  return 'js'
+  let rank = 0
+  let best = 'js'
+  const score = { js: 0, jsx: 1, ts: 2, tsx: 3 }
+  for (const m of content.matchAll(/<script\b[^>]*\blang\s*=\s*['"]([^'"]+)['"]/gi)) {
+    const raw = m[1].toLowerCase()
+    const lang = raw === 'tsx' ? 'tsx'
+      : (raw === 'ts' || raw === 'typescript') ? 'ts'
+        : raw === 'jsx' ? 'jsx' : 'js'
+    if (score[lang] > rank) {
+      rank = score[lang]
+      best = lang
+    }
+  }
+  return best
 }
 
 function langForFile(filePath, content) {
@@ -181,7 +188,41 @@ function fingerprintBody(bodyNode) {
   }
 }
 
-/** 从单个文件 AST 中提取顶层函数及导出的箭头/函数表达式（含组件外工具函数） */
+/** 从对象字面量（含 Vue Options API methods/computed 或工具对象）中提取函数 */
+function extractObjectFunctions(objNode, recordFn, exported, { allowVueOptions = false } = {}) {
+  if (!objNode || objNode.type !== 'ObjectExpression') return
+  for (const prop of objNode.properties ?? []) {
+    if (prop.type !== 'Property' || prop.computed) continue
+    const keyName = prop.key?.type === 'Identifier'
+      ? prop.key.name
+      : prop.key?.type === 'Literal' && typeof prop.key.value === 'string'
+        ? prop.key.value
+        : null
+    if (!keyName) continue
+
+    const val = prop.value
+    if (val?.type === 'FunctionExpression' || val?.type === 'ArrowFunctionExpression') {
+      recordFn(keyName, val, exported)
+    } else if (allowVueOptions && (keyName === 'methods' || keyName === 'computed') && val?.type === 'ObjectExpression') {
+      extractObjectFunctions(val, recordFn, exported, { allowVueOptions: false })
+    }
+  }
+}
+
+/** 解包 Vue defineComponent({...}) / Vue.extend({...}) 中的选项对象 */
+function unwrapOptionsObject(node) {
+  if (!node) return null
+  if (node.type === 'ObjectExpression') return node
+  if (node.type === 'CallExpression' && node.arguments?.length >= 1 && node.arguments[0]?.type === 'ObjectExpression') {
+    const callee = node.callee
+    const isDefineComponent = callee?.type === 'Identifier' && callee.name === 'defineComponent'
+    const isVueExtend = callee?.type === 'MemberExpression' && !callee.computed && callee.property?.name === 'extend'
+    if (isDefineComponent || isVueExtend) return node.arguments[0]
+  }
+  return null
+}
+
+/** 从单个文件 AST 中提取顶层函数、Vue Options API 方法、导出对象方法及类方法 */
 function extractFunctionsFromProgram(program, filePath, code, starts, { minLines, minNodes }) {
   const fns = []
   const body = program?.body ?? []
@@ -214,16 +255,30 @@ function extractFunctionsFromProgram(program, filePath, code, starts, { minLines
     })
   }
 
+  const inspectClass = (clsNode, exported) => {
+    for (const member of clsNode?.body?.body ?? []) {
+      if (member.type !== 'MethodDefinition' || member.computed) continue
+      const name = member.key?.type === 'Identifier' ? member.key.name : null
+      if (name && member.value?.type === 'FunctionExpression') {
+        recordFn(name, member.value, exported)
+      }
+    }
+  }
+
   const inspectDecl = (decl, exported) => {
     if (!decl) return
     if (decl.type === 'FunctionDeclaration' && decl.id?.name) {
       recordFn(decl.id.name, decl, exported)
+    } else if (decl.type === 'ClassDeclaration') {
+      inspectClass(decl, exported)
     } else if (decl.type === 'VariableDeclaration') {
       for (const d of decl.declarations ?? []) {
         if (d.id?.type !== 'Identifier') continue
         const init = d.init
         if (init?.type === 'ArrowFunctionExpression' || init?.type === 'FunctionExpression') {
           recordFn(d.id.name, init, exported)
+        } else if (init?.type === 'ObjectExpression' && exported) {
+          extractObjectFunctions(init, recordFn, true)
         }
       }
     }
@@ -236,8 +291,13 @@ function extractFunctionsFromProgram(program, filePath, code, starts, { minLines
       const decl = stmt.declaration
       if (decl?.type === 'FunctionDeclaration' && decl.id?.name) {
         recordFn(decl.id.name, decl, true)
+      } else if (decl?.type === 'ClassDeclaration' || decl?.type === 'ClassExpression') {
+        inspectClass(decl, true)
+      } else {
+        const optObj = unwrapOptionsObject(decl)
+        if (optObj) extractObjectFunctions(optObj, recordFn, true, { allowVueOptions: true })
       }
-    } else if (stmt.type === 'FunctionDeclaration' || stmt.type === 'VariableDeclaration') {
+    } else if (stmt.type === 'FunctionDeclaration' || stmt.type === 'VariableDeclaration' || stmt.type === 'ClassDeclaration') {
       inspectDecl(stmt, false)
     }
   }
@@ -251,8 +311,10 @@ function extractFunctionsFromProgram(program, filePath, code, starts, { minLines
  * @param {{path: string, content: string}[]} opts.files
  * @param {(file: string) => {scope: string, feature: string|null}} opts.ownerOf
  * @param {object} opts.convergeConfig
+ * @param {Map<string, {program: object, code: string, starts: number[]}>|null} [opts.parsedPrograms]
+ * @param {Map<string, {confirmedDead: boolean}>|null} [opts.deadFiles]
  */
-export function analyzeDuplicateFunctions({ files, ownerOf, convergeConfig }) {
+export function analyzeDuplicateFunctions({ files, ownerOf, convergeConfig, parsedPrograms = null, deadFiles = null }) {
   const {
     duplicateMinLines = 6,
     duplicateMinNodes = 25,
@@ -260,11 +322,11 @@ export function analyzeDuplicateFunctions({ files, ownerOf, convergeConfig }) {
     duplicateMaxClusters = 30
   } = convergeConfig
 
-  const parser = tryLoadOxcParser()
-  if (!parser) {
+  const parser = parsedPrograms ? null : tryLoadOxcParser()
+  if (!parsedPrograms && !parser) {
     return {
       engine: 'unavailable',
-      summary: { scannedFunctions: 0, exactCloneGroups: 0, twinCandidatePairs: 0, clusterCount: 0 },
+      summary: { scannedFunctions: 0, exactCloneGroups: 0, twinCandidateGroups: 0, pairCount: 0, clusterCount: 0 },
       clusters: [],
       pairs: []
     }
@@ -273,22 +335,37 @@ export function analyzeDuplicateFunctions({ files, ownerOf, convergeConfig }) {
   const allFns = []
   for (const { path, content } of files) {
     if (SKIP_PATH_RE.test(path)) continue
-    const isSfc = SFC_EXTENSIONS.some((e) => path.endsWith(e))
-    const code = isSfc ? scriptOnly(content) : content
-    if (!code.trim()) continue
+    if (deadFiles?.get(path)?.confirmedDead) continue
 
-    const lang = langForFile(path, content)
-    const fakeFilename = isSfc ? `${path}.${lang}` : path
-    let parsed
-    try {
-      parsed = parser.parseSync(fakeFilename, code, { lang })
-    } catch {
+    let program
+    let code
+    let starts
+    const cached = parsedPrograms?.get(path)
+    if (cached) {
+      program = cached.program
+      code = cached.code
+      starts = cached.starts
+    } else if (parser) {
+      const isSfc = SFC_EXTENSIONS.some((e) => path.endsWith(e))
+      code = isSfc ? scriptOnly(content) : content
+      if (!code.trim()) continue
+
+      const lang = langForFile(path, content)
+      const fakeFilename = isSfc ? `${path}.${lang}` : path
+      let parsed
+      try {
+        parsed = parser.parseSync(fakeFilename, code, { lang })
+      } catch {
+        continue
+      }
+      if (!parsed?.program) continue
+      program = parsed.program
+      starts = lineStartsOf(code)
+    } else {
       continue
     }
-    if (!parsed?.program) continue
 
-    const starts = lineStartsOf(code)
-    const fns = extractFunctionsFromProgram(parsed.program, path, code, starts, {
+    const fns = extractFunctionsFromProgram(program, path, code, starts, {
       minLines: duplicateMinLines,
       minNodes: duplicateMinNodes
     })

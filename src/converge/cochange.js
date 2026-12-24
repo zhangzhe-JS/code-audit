@@ -75,13 +75,14 @@ function resolveEffectiveTiers(cfg, analyzedCommits) {
   }
 }
 
-function classifyPairTier({ cochanges, confidence, crossFeature }, effectiveTiers) {
+function classifyPairTier({ cochanges, confidence, jaccard, crossFeature }, effectiveTiers) {
   const hit = (t) => (
     crossFeature
       ? cochanges >= t.crossFeatureMinCochanges && confidence >= t.crossFeatureMinConfidence
       : cochanges >= t.minCochanges && confidence >= t.minConfidence
   )
-  if (hit(effectiveTiers.high)) return 'high'
+  // 防止「极少修改的新文件 × 高频核心文件」凭 100% 单向置信度误升 high 级并粘连共变簇
+  if (hit(effectiveTiers.high) && jaccard >= 0.15) return 'high'
   if (hit(effectiveTiers.watch)) return 'watch'
   return 'weak'
 }
@@ -198,6 +199,7 @@ export function analyzeCochange({
 
   const cleaning = {
     totalRawCommits: rawCommits.length,
+    truncatedByMaxCommits: rawCommits.length >= cfg.maxCommits,
     filteredNoiseSubject: 0,
     filteredNoActiveFiles: 0,
     filteredMegaCommits: 0,
@@ -306,7 +308,7 @@ export function analyzeCochange({
       ownerB.feature &&
       ownerA.feature !== ownerB.feature
     )
-    const tier = classifyPairTier({ cochanges, confidence, crossFeature }, effectiveTiers)
+    const tier = classifyPairTier({ cochanges, confidence, jaccard, crossFeature }, effectiveTiers)
 
     pairs.push({
       fileA,

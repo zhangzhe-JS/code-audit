@@ -45,6 +45,7 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
     const ignored = new Set(snap.list(globs(config.scanIgnore)))
 
     const activeSources = allSources.filter((f) => {
+      if (f.endsWith('.d.ts')) return false
       if (testFiles.has(f) || ignored.has(f)) return false
       if (isQuarantinedPath(f, config)) return false
       return true
@@ -67,10 +68,14 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
     const { ownerOf, summarize } = createFeatureOwner({
       files: activeSources,
       fileContents,
+      astImports,
       config,
       sharedSegments: convergeConfig.sharedSegments
     })
     const ownership = summarize(activeSources)
+
+    // 2.5 加载已有 code-audit 产物（供过度拆分、重复函数与多源证据分级共用，过滤死代码噪音）
+    const auditEvidence = loadAuditEvidence({ auditDir, project: projectName })
 
     // 3. 跨业务域私有引用
     const crossFeature = analyzeCrossFeature({
@@ -89,14 +94,17 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
       outgoing: astImports.outgoing,
       ownerOf,
       config,
-      convergeConfig
+      convergeConfig,
+      deadFiles: auditEvidence.deadFiles
     })
 
-    // 5. 跨目录重复造轮子 / 双胞胎函数探测（P0-c）
+    // 5. 跨目录重复造轮子 / 双胞胎函数探测（P0-c，复用 AST 解析结果避免重复解析）
     const duplicateFunctions = analyzeDuplicateFunctions({
       files: fileContents,
       ownerOf,
-      convergeConfig
+      convergeConfig,
+      parsedPrograms: astImports.engine === 'oxc-parser' ? astImports.parsedPrograms : null,
+      deadFiles: auditEvidence.deadFiles
     })
 
     // 6. Git 共变耦合
@@ -108,8 +116,7 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
       convergeConfig
     })
 
-    // 5. 加载已有 code-audit 产物 + 多源交叉印证（A / B / C 分级）
-    const auditEvidence = loadAuditEvidence({ auditDir, project: projectName })
+    // 7. 多源交叉印证（A / B / C 分级）
     const evidence = correlateEvidence({
       crossFeature,
       cochange: cochangeResult,

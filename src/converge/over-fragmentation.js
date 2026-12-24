@@ -11,6 +11,7 @@
  */
 import { posix } from 'node:path'
 import { SFC_EXTENSIONS, scriptOnly } from '../collect/source-text.js'
+import { stripComments } from '../collect/strip-comments.js'
 import { globToRegExp } from '../collect/glob-imports.js'
 
 const DATA_ONLY_PATH_RE = /(?:^|\/)(?:constants?|enums?|types?|typings|i18n|locales?|mocks?|styles?|assets|icons?|config)\b|\.(?:constants?|enum|types?|d)\.[jt]s$/i
@@ -46,29 +47,27 @@ function detectThinWrapper({ path, content, effectiveLines, maxLines, outgoingCo
 
   const isSfc = SFC_EXTENSIONS.some((e) => path.endsWith(e))
   if (isSfc) {
-    // Vue 空壳组件：仅导入 1 个子组件，无 methods/computed/watch/data/props 逻辑，模板极短
+    // Vue 空壳组件：仅导入 1 个子组件，无自身逻辑/模板控制流，模板极短
     if (outgoingCount !== 1) return null
     const script = scriptOnly(content)
-    const hasLogic = /\b(?:methods|computed|watch|data\s*\(|created\s*\(|mounted\s*\(|props\s*:|defineProps|defineEmits|ref\s*\(|reactive\s*\(|computed\s*\()\b/.test(script)
+    const hasLogic = /\b(?:methods|computed|watch|data\s*\(|created\s*\(|mounted\s*\(|setup\s*\(|mixins\s*:|emits\s*:|props\s*:|defineProps|defineEmits|ref\s*\(|reactive\s*\(|computed\s*\(|provide\s*\(|inject\s*\(|onMounted\s*\(|onBeforeMount\s*\(|watchEffect\s*\(|useStore\s*\(|useRouter\s*\()\b/.test(script)
     if (hasLogic) return null
     const tplMatch = content.match(/<template\b[^>]*>([\s\S]*?)<\/template>/i)
-    const tplLines = tplMatch ? countNonEmptyLines(tplMatch[1]) : 0
+    const tplBody = tplMatch ? tplMatch[1] : ''
+    if (/\bv-(?:if|else-if|else|for|show)\b/.test(tplBody)) return null
+    const tplLines = countNonEmptyLines(tplBody)
     if (tplLines > 0 && tplLines <= 10) {
       return { reason: `纯透传壳组件（仅 ${effectiveLines} 行，无自身状态/方法，仅包了一层子组件）` }
     }
     return null
   }
 
-  // JS/TS 纯 re-export 或单句转发层
-  const stripped = content
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/\/\/.*$/gm, '')
-    .trim()
+  // JS/TS 纯 re-export 或单句转发层（用 stripComments 避免破坏字符串里的 https://）
+  const stripped = stripComments(content).trim()
   if (!stripped) return null
 
-  const stmts = stripped.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
-  // 全部语句都是 export ... from '...' 或 import ... + export default ...
-  const allReexport = stmts.every((l) => /^export\s+(?:\*|\{[^}]*\})\s+from\s+['"][^'"]+['"]\s*;?$/.test(l))
+  // 全部语句都是 export ... from '...'（支持多行花括号 re-export）
+  const allReexport = /^(?:export\s+(?:\*(?:\s+as\s+\w+)?|\{[^}]*\})\s+from\s+['"][^'"]+['"]\s*;?\s*)+$/.test(stripped)
   if (allReexport && outgoingCount === 1) {
     return { reason: `纯转发文件（仅 ${effectiveLines} 行，原样 re-export 另一个文件）` }
   }
@@ -101,7 +100,8 @@ export function analyzeOverFragmentation({
   outgoing,
   ownerOf,
   config = {},
-  convergeConfig
+  convergeConfig,
+  deadFiles = null
 }) {
   const {
     microFileMaxLines = 60,
@@ -110,10 +110,13 @@ export function analyzeOverFragmentation({
     thinWrapperMaxLines = 25
   } = convergeConfig
 
-  // 路由菜单显式登记的入口页（如 channelWrapper.vue、index.vue）不判成碎文件或空壳层
-  const menuEntryRes = (config.menus ?? [])
-    .filter((m) => !m.global)
-    .flatMap((m) => m.files.map(globToRegExp))
+  // 路由菜单与项目入口显式登记的文件不判成碎文件或空壳层
+  const menuEntryRes = [
+    ...(config.entries ?? []).map(globToRegExp),
+    ...(config.menus ?? [])
+      .filter((m) => !m.global)
+      .flatMap((m) => m.files.map(globToRegExp))
+  ]
   const isMenuEntry = (filePath) => menuEntryRes.some((re) => re.test(filePath))
 
   const singleUseFiles = []
@@ -121,13 +124,18 @@ export function analyzeOverFragmentation({
   const childrenByParent = new Map()
 
   for (const { path, content } of files) {
+    if (deadFiles?.get(path)?.confirmedDead) continue
     const owner = ownerOf(path)
     if (owner.scope === 'global') continue
     if (isMenuEntry(path)) continue
 
     const effectiveLines = countNonEmptyLines(content)
     const refs = refsByTarget.get(path) ?? []
-    const uniqueImporters = [...new Set(refs.map((r) => r.from))]
+    const uniqueImporters = [...new Set(
+      refs
+        .filter((r) => !deadFiles?.get(r.from)?.confirmedDead)
+        .map((r) => r.from)
+    )]
     const outCount = outgoing.get(path)?.size ?? 0
     const role = classifyRole(path)
 

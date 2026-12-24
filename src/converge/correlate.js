@@ -124,8 +124,6 @@ export function correlateEvidence({ crossFeature, cochange, outgoing, auditEvide
       grade = 'C'
     } else if (p.tier !== 'weak' && (rel !== 'none' || sharedApis.length > 0)) {
       grade = 'A'
-    } else if (p.tier === 'high' && p.crossFeature) {
-      grade = 'B'
     } else if (p.tier === 'high') {
       grade = 'B'
     } else {
@@ -156,6 +154,7 @@ export function correlateEvidence({ crossFeature, cochange, outgoing, auditEvide
 
   // 优先放：多业务域偷调的热点私有文件（建议评估下沉公共目录）
   for (const t of crossFeature.hotTargets) {
+    if (aiReviewQueue.length >= 10) break
     if (deadFiles.get(t.target)?.confirmedDead) continue
     aiReviewQueue.push({
       id: `R${aiReviewQueue.length + 1}`,

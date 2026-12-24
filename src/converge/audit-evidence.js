@@ -8,7 +8,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-const DEAD_STATUSES = new Set(['unused', 'dead-only-ref', 'dormant', 'test-only'])
+const DEAD_STATUSES = new Set(['dead', 'dead-only-ref', 'dormant', 'test-only'])
 
 function readJsonIfExists(filePath) {
   if (!existsSync(filePath)) return null
@@ -66,7 +66,7 @@ export function loadAuditEvidence({ auditDir, project }) {
       deadFiles.set(item.target, {
         status: item.status,
         confirmedDead,
-        verifyResult: item.verify?.status ?? null
+        verifyResult: item.verify ? (item.verify.passed ? 'passed' : 'failed') : null
       })
     }
   }
@@ -91,6 +91,7 @@ export function loadAuditEvidence({ auditDir, project }) {
         addEp(def.file, key)
         for (const c of def.callers ?? []) addEp(c.from, key)
       }
+      for (const c of ep.callers ?? []) addEp(c.from, key)
       for (const r of ep.sdk?.refs ?? []) addEp(r.from, key)
 
       const hits = Number(ep.nginx?.hits ?? ep.hits ?? 0) || 0

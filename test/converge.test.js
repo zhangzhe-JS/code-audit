@@ -233,36 +233,59 @@ test('scanConverge: 端到端验证宽采集三档分级、低活跃自适应与
   }
 })
 
-test('ast-imports + audit-evidence: 忽略 TS import type，并复用 code-audit 死代码产物降级为 C 级', () => {
+test('ast-imports + audit-evidence: 忽略 TS import type 与行内 type，并复用 code-audit dead 产物与 api.json callers', () => {
   const auditDir = mkdtempSync(join(tmpdir(), 'code-converge-audit-'))
   const repo = mkdtempSync(join(tmpdir(), 'code-converge-ts-'))
   try {
     gitIn(repo, ['init', '-b', 'main'])
     writeFiles(repo, {
-      'src/features/a/typeOnly.ts': `import type { Foo } from '../b/types'\nexport const x: Foo = 1\n`,
+      'src/features/a/typeOnly.ts': `import type { Foo } from '../b/types'\nimport { type Bar } from '../b/types'\nexport const x: Foo = 1\nexport const z: Bar = 'ok'\n`,
       'src/features/a/deadImporter.ts': `import { bar } from '../b/util'\nexport const y = bar\n`,
-      'src/features/b/types.ts': `export type Foo = number\n`,
-      'src/features/b/util.ts': `export const bar = 2\n`
+      'src/features/a/liveCaller.ts': `import { shared } from '../b/util'\nexport const liveVal = shared\n`,
+      'src/features/b/types.ts': `export type Foo = number\nexport type Bar = string\n`,
+      'src/features/b/types.d.ts': `export type Ambient = boolean\n`,
+      'src/features/b/util.ts': `export const bar = 2\nexport const shared = 3\n`
     })
     gitIn(repo, ['add', '.'])
     gitIn(repo, ['commit', '-m', 'feat: init ts'])
 
-    // 模拟 code-audit 产出的 demo-ts.files.json，把 deadImporter.ts 标为 unused
+    // 模拟真实 code-audit 产物：status 使用真实 schema 值 'dead'，api.json 的 callers 位于 ep.callers
     writeFileSync(join(auditDir, 'demo-ts.files.json'), JSON.stringify({
       version: 1,
-      items: [{ kind: 'file', target: 'src/features/a/deadImporter.ts', status: 'unused' }]
+      items: [{ kind: 'file', target: 'src/features/a/deadImporter.ts', status: 'dead', verify: { passed: true } }]
+    }))
+    writeFileSync(join(auditDir, 'demo-ts.api.json'), JSON.stringify({
+      version: 1,
+      endpoints: [{
+        key: 'GET /api/orders',
+        method: 'GET',
+        path: '/api/orders',
+        status: 'live',
+        definitions: [{ file: 'src/api/order.ts', line: 1, fn: 'listOrders', state: 'live' }],
+        callers: [
+          { from: 'src/features/a/liveCaller.ts', name: 'listOrders' },
+          { from: 'src/features/b/util.ts', name: 'listOrders' }
+        ]
+      }]
     }))
 
     const config = resolveConfig({ aliases: { '@': 'src' } })
     const res = scanConverge({ root: repo, project: 'demo-ts', config, auditDir })
 
     assert.equal(res.engines.ast, 'oxc-parser')
-    assert.deepEqual(res.engines.auditSources, ['demo-ts.files.json'])
-    // typeOnly.ts 的 import type 被忽略，只剩 deadImporter.ts 的 1 条运行时跨业务域边
-    assert.equal(res.crossFeature.summary.edgeCount, 1)
-    // 因为引用方已被 code-audit 判为 unused，证据等级自动降为 C
-    assert.equal(res.evidence.gradedEdges[0].grade, 'C')
-    assert.equal(res.evidence.gradedEdges[0].deadFrom, true)
+    assert.deepEqual(res.engines.auditSources, ['demo-ts.files.json', 'demo-ts.api.json'])
+    // .d.ts 不计入活跃源码
+    assert.equal(res.summary.activeSourceFiles, 5)
+    // typeOnly.ts 的 import type 和 import { type Bar } 均被忽略，剩 deadImporter 与 liveCaller 两条边
+    assert.equal(res.crossFeature.summary.edgeCount, 2)
+    const deadEdge = res.evidence.gradedEdges.find((e) => e.from === 'src/features/a/deadImporter.ts')
+    const liveEdge = res.evidence.gradedEdges.find((e) => e.from === 'src/features/a/liveCaller.ts')
+    // deadImporter 被 code-audit 判为 dead → 证据等级自动降为 C
+    assert.equal(deadEdge.grade, 'C')
+    assert.equal(deadEdge.deadFrom, true)
+    // liveCaller 与 b/util 共用 ep.callers 中的接口 → 升级为 A 级多源实锤
+    assert.equal(liveEdge.grade, 'A')
+    assert.ok(liveEdge.evidenceTags.some((t) => t.includes('共用接口(1)')))
   } finally {
     rmSync(repo, { recursive: true, force: true })
     rmSync(auditDir, { recursive: true, force: true })
@@ -327,6 +350,118 @@ test('duplicate-functions: 识别跨文件换皮克隆与疑似双胞胎函数',
     assert.equal(res.duplicateFunctions.summary.exactCloneGroups, 1)
     assert.equal(res.duplicateFunctions.clusters[0].kind, 'exact-clone')
     assert.equal(res.duplicateFunctions.clusters[0].members.length, 2)
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('回归: views/<feature>/{components,utils} 不被误判为二级容器', () => {
+  const fileContents = [
+    { path: 'src/views/order/index.vue', content: `<script>\nimport T from './components/OrderTable.vue'\nexport default { components: { T } }\n</script>` },
+    { path: 'src/views/order/components/OrderTable.vue', content: `<script>\nimport { fmt } from '../utils/format'\nexport default { methods: { fmt } }\n</script>` },
+    { path: 'src/views/order/utils/format.js', content: 'export const fmt = (v) => String(v)\n' }
+  ]
+  const config = {
+    sourceRoots: ['src'],
+    menus: [{ name: '订单管理', files: ['src/views/order/index.vue'] }]
+  }
+  const { ownerOf, summarize } = createFeatureOwner({
+    files: fileContents.map((f) => f.path),
+    fileContents,
+    config
+  })
+  assert.equal(ownerOf('src/views/order/index.vue').feature, '订单管理')
+  assert.equal(ownerOf('src/views/order/components/OrderTable.vue').feature, '订单管理')
+  assert.equal(ownerOf('src/views/order/utils/format.js').feature, '订单管理')
+  assert.equal(summarize(fileContents.map((f) => f.path)).unassignedFiles.length, 0)
+  const cf = analyzeCrossFeature({ files: fileContents, ownerOf })
+  assert.equal(cf.summary.edgeCount, 0)
+})
+
+test('回归: duplicate-functions 支持 Vue Options API 方法提取并跳过死代码文件', () => {
+  const auditDir = mkdtempSync(join(tmpdir(), 'code-converge-dup-audit-'))
+  const repo = mkdtempSync(join(tmpdir(), 'code-converge-dup-vue-'))
+  try {
+    gitIn(repo, ['init', '-b', 'main'])
+    const vueBody = (fnName, fallback) => `<template><div /></template>
+<script>
+export default {
+  methods: {
+    ${fnName}(val) {
+      if (val === null || val === undefined || val === '') return '${fallback}'
+      const num = Number(val)
+      if (!Number.isFinite(num)) return '${fallback}'
+      return num.toFixed(2).replace(/\\B(?=(\\d{3})+(?!\\d))/g, ',')
+    }
+  }
+}
+</script>\n`
+    writeFiles(repo, {
+      'src/features/a/PageA.vue': vueBody('formatAmount', '--'),
+      'src/features/b/PageB.vue': vueBody('formatMoney', '-'),
+      'src/features/c/DeadPage.vue': vueBody('formatDead', '0')
+    })
+    gitIn(repo, ['add', '.'])
+    gitIn(repo, ['commit', '-m', 'feat: add vue options methods'])
+
+    writeFileSync(join(auditDir, 'dup-vue.files.json'), JSON.stringify({
+      version: 1,
+      items: [{ kind: 'file', target: 'src/features/c/DeadPage.vue', status: 'dead' }]
+    }))
+
+    const config = resolveConfig({ aliases: { '@': 'src' } })
+    const res = scanConverge({ root: repo, project: 'dup-vue', config, auditDir })
+
+    assert.equal(res.duplicateFunctions.summary.exactCloneGroups, 1)
+    const files = res.duplicateFunctions.clusters[0].members.map((m) => m.file)
+    assert.deepEqual(files, ['src/features/a/PageA.vue', 'src/features/b/PageB.vue'])
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+    rmSync(auditDir, { recursive: true, force: true })
+  }
+})
+
+test('回归: Vue 双 script 块 lang=ts、import.meta.glob 盲区、空壳误报与报告解析报错数', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'code-converge-reg-'))
+  try {
+    gitIn(repo, ['init', '-b', 'main'])
+    writeFiles(repo, {
+      'src/features/a/DualScript.vue': `<template><div v-if="ok"><Child /></div></template>
+<script>
+export default { name: 'DualScript' }
+</script>
+<script setup lang="ts">
+import Child from './Child.vue'
+const ok: boolean = true
+const mods = import.meta.glob('./extra/*.ts')
+console.log(ok, mods)
+</script>\n`,
+      'src/features/a/Child.vue': `<template><div>child</div></template>\n<script>export default { mixins: [{}], data() { return { a: 1 } } }</script>\n`,
+      'src/features/a/MultiLineReexport.js': `export {\n  foo,\n  bar\n} from './helper'\n`,
+      'src/features/a/helper.js': `export const foo = 'https://example.com'\nexport const bar = 2\n`,
+      'src/features/a/Broken.js': `export const broken = (\n`
+    })
+    gitIn(repo, ['add', '.'])
+    gitIn(repo, ['commit', '-m', 'feat: regression cases'])
+
+    const config = resolveConfig({ aliases: { '@': 'src' } })
+    const res = scanConverge({ root: repo, project: 'reg-demo', config })
+
+    // DualScript.vue 的双 script 块（第二块 lang="ts"）应正常解析，仅 Broken.js 报错
+    assert.equal(res.crossFeature.blindSpots.parseErrorsCount, 1)
+    assert.equal(res.crossFeature.blindSpots.parseErrorSamples[0].file, 'src/features/a/Broken.js')
+    // import.meta.glob 被显式记入动态加载盲区
+    assert.equal(res.crossFeature.blindSpots.dynamicImportsCount, 1)
+    // DualScript.vue 含 v-if 不应被误判为空壳，MultiLineReexport.js 应被识别为纯转发空壳
+    const wrappers = res.overFragmentation.thinWrappers.map((w) => w.file)
+    assert.ok(!wrappers.includes('src/features/a/DualScript.vue'))
+    assert.ok(wrappers.includes('src/features/a/MultiLineReexport.js'))
+
+    // 报告顶部自检行不应在有解析报错时仍显示 "0 解析报错"
+    const md = formatConvergeMarkdown(res)
+    assert.match(md, /1 解析报错/)
+    assert.doesNotMatch(md, /覆盖 .*，0 解析报错/)
+    assert.match(md, /「四」里标出\*\*双向互引\*\*/)
   } finally {
     rmSync(repo, { recursive: true, force: true })
   }

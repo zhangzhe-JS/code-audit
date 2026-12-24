@@ -23,13 +23,20 @@ function isLocalOrAliasSpec(spec, aliases) {
 }
 
 function sfcLang(content) {
-  const m = content.match(/<script\b[^>]*\blang\s*=\s*['"]([^'"]+)['"]/i)
-  if (!m) return 'js'
-  const raw = m[1].toLowerCase()
-  if (raw === 'tsx') return 'tsx'
-  if (raw === 'ts' || raw === 'typescript') return 'ts'
-  if (raw === 'jsx') return 'jsx'
-  return 'js'
+  let rank = 0
+  let best = 'js'
+  const score = { js: 0, jsx: 1, ts: 2, tsx: 3 }
+  for (const m of content.matchAll(/<script\b[^>]*\blang\s*=\s*['"]([^'"]+)['"]/gi)) {
+    const raw = m[1].toLowerCase()
+    const lang = raw === 'tsx' ? 'tsx'
+      : (raw === 'ts' || raw === 'typescript') ? 'ts'
+        : raw === 'jsx' ? 'jsx' : 'js'
+    if (score[lang] > rank) {
+      rank = score[lang]
+      best = lang
+    }
+  }
+  return best
 }
 
 function langForFile(filePath, content) {
@@ -80,7 +87,10 @@ function walkAstImports(program, code, starts) {
     if (!node || typeof node !== 'object') continue
 
     if (node.type === 'ImportDeclaration') {
-      if (node.importKind !== 'type' && node.source?.value) {
+      const allTypeSpecifiers = Array.isArray(node.specifiers) &&
+        node.specifiers.length > 0 &&
+        node.specifiers.every((s) => s.importKind === 'type')
+      if (node.importKind !== 'type' && !allTypeSpecifiers && node.source?.value) {
         staticSpecs.push({
           spec: node.source.value,
           line: lineOfOffset(starts, node.start ?? 0),
@@ -91,7 +101,11 @@ function walkAstImports(program, code, starts) {
     }
 
     if (node.type === 'ExportNamedDeclaration' || node.type === 'ExportAllDeclaration') {
-      if (node.exportKind !== 'type' && node.source?.value) {
+      const allTypeSpecifiers = node.type === 'ExportNamedDeclaration' &&
+        Array.isArray(node.specifiers) &&
+        node.specifiers.length > 0 &&
+        node.specifiers.every((s) => s.exportKind === 'type')
+      if (node.exportKind !== 'type' && !allTypeSpecifiers && node.source?.value) {
         staticSpecs.push({
           spec: node.source.value,
           line: lineOfOffset(starts, node.start ?? 0),
@@ -115,6 +129,24 @@ function walkAstImports(program, code, starts) {
         dynamicExprs.push({ line, expr: snippet })
       }
       continue
+    }
+
+    if (
+      node.type === 'CallExpression' &&
+      node.callee?.type === 'MemberExpression' &&
+      !node.callee.computed &&
+      node.callee.property?.type === 'Identifier'
+    ) {
+      const prop = node.callee.property.name
+      const isMetaGlob = (prop === 'glob' || prop === 'globEager') && node.callee.object?.type === 'MetaProperty'
+      const isRequireContext = prop === 'context' && node.callee.object?.type === 'Identifier' && node.callee.object.name === 'require'
+      if (isMetaGlob || isRequireContext) {
+        const snippet = typeof node.start === 'number' && typeof node.end === 'number'
+          ? code.slice(node.start, Math.min(node.end, node.start + 80)).replace(/\s+/g, ' ').trim()
+          : `${isMetaGlob ? 'import.meta.glob' : 'require.context'}(...)`
+        dynamicExprs.push({ line: lineOfOffset(starts, node.start ?? 0), expr: snippet })
+        continue
+      }
     }
 
     if (
@@ -163,6 +195,7 @@ export function extractAstImports({ files, aliases = {}, auditSampleSize = 5 }) 
 
   const refsByTarget = new Map()
   const outgoing = new Map()
+  const parsedPrograms = new Map()
   const parseErrors = []
   const unresolved = []
   const dynamic = []
@@ -202,6 +235,7 @@ export function extractAstImports({ files, aliases = {}, auditSampleSize = 5 }) 
       engine: 'regex-fallback',
       refsByTarget,
       outgoing,
+      parsedPrograms,
       blindSpots: {
         parseErrorsCount: 0,
         parseErrorSamples: [],
@@ -234,6 +268,7 @@ export function extractAstImports({ files, aliases = {}, auditSampleSize = 5 }) 
     if (!parsed.program) continue
 
     const starts = lineStartsOf(code)
+    parsedPrograms.set(path, { program: parsed.program, code, starts })
     const { staticSpecs, dynamicExprs } = walkAstImports(parsed.program, code, starts)
 
     for (const d of dynamicExprs) {
@@ -262,6 +297,7 @@ export function extractAstImports({ files, aliases = {}, auditSampleSize = 5 }) 
     engine: 'oxc-parser',
     refsByTarget,
     outgoing,
+    parsedPrograms,
     blindSpots: {
       parseErrorsCount: parseErrors.length,
       parseErrorSamples: parseErrors.slice(0, auditSampleSize),

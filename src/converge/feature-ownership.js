@@ -81,7 +81,7 @@ function mergeFeatureNames(names) {
  * @param {object} [opts.config]  code-audit / code-converge 配置
  * @param {string[]} [opts.sharedSegments] 自定义公共目录段
  */
-export function createFeatureOwner({ files, fileContents = null, config = {}, sharedSegments = DEFAULT_SHARED_SEGMENTS }) {
+export function createFeatureOwner({ files, fileContents = null, astImports = null, config = {}, sharedSegments = DEFAULT_SHARED_SEGMENTS }) {
   const sourceRoots = config.sourceRoots?.length ? config.sourceRoots : ['src']
   const menus = Array.isArray(config.menus) ? config.menus : []
   const aliases = config.aliases ?? {}
@@ -94,7 +94,8 @@ export function createFeatureOwner({ files, fileContents = null, config = {}, sh
   const specificMenus = menus.filter((m) => !m.global)
 
   // 识别二级容器目录（例如 src/views/admin 下既有独立子目录、又有少量 wrapper 单文件）
-  // 判定标准：在 src/views/<area>/ 下存在至少 2 个不同子目录时，将 src/views/<area> 视为二级容器
+  // 判定标准：在 src/views/<area>/ 下存在至少 2 个非公共支撑类（components/utils/hooks 等）的业务子目录时，
+  // 才将 src/views/<area> 视为二级容器，避免把单个业务页面目录（如 views/order/{components,utils}）误判为容器
   const subdirsByLevel2 = new Map()
   for (const f of files) {
     for (const root of sourceRoots) {
@@ -102,6 +103,7 @@ export function createFeatureOwner({ files, fileContents = null, config = {}, sh
       if (!f.startsWith(prefix)) continue
       const segs = f.slice(prefix.length).split('/')
       if (segs.length >= 4 && (segs[0] === 'views' || segs[0] === 'pages')) {
+        if (sharedSet.has(segs[2])) continue
         const l2 = `${root}/${segs[0]}/${segs[1]}`
         const set = subdirsByLevel2.get(l2) ?? new Set()
         set.add(segs[2])
@@ -167,7 +169,14 @@ export function createFeatureOwner({ files, fileContents = null, config = {}, sh
       }
     }
     if (wrapperFiles.length > 0) {
-      const refs = findImportRefs({ files: wrapperFiles, targets: files, aliases })
+      const wrapperSet = new Set(wrapperFiles.map((w) => w.path))
+      const refs = astImports?.refsByTarget
+        ? new Map(
+            [...astImports.refsByTarget.entries()]
+              .map(([target, list]) => [target, list.filter((r) => wrapperSet.has(r.from))])
+              .filter(([, list]) => list.length > 0)
+          )
+        : findImportRefs({ files: wrapperFiles, targets: files, aliases })
       const importedDirsByWrapper = new Map()
       for (const [target, list] of refs) {
         const conv = inferConventionFeature(target, sourceRoots, containerDirs)

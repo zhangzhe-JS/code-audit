@@ -84,6 +84,8 @@ async function main() {
   const minCochanges = numOpt(values['min-cochanges'], 'min-cochanges', { min: 2, int: true })
   const minConfidence = numOpt(values['min-confidence'], 'min-confidence', { min: 0, max: 1 })
   if (minCochanges !== undefined || minConfidence !== undefined) {
+    if (minCochanges !== undefined && minCochanges < 2) converge.captureMinCochanges = minCochanges
+    if (minConfidence !== undefined && minConfidence < 0.3) converge.captureMinConfidence = minConfidence
     converge.tiers = {
       high: {
         ...(minCochanges !== undefined ? { minCochanges } : {}),
