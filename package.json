@@ -5,7 +5,8 @@
   "type": "module",
   "private": true,
   "bin": {
-    "code-audit": "./bin/code-audit.js"
+    "code-audit": "./bin/code-audit.js",
+    "code-converge": "./bin/code-converge.js"
   },
   "files": [
     "bin",

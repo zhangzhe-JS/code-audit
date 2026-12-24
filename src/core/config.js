@@ -10,6 +10,7 @@ import { resolve } from 'node:path'
 import { STATUSES, STATUS_LABELS } from './schema.js'
 import { BUNDLERS as BUNDLER_ADAPTERS } from '../verify/bundlers/index.js'
 import { validateApiConfig } from '../api/rules.js'
+import { resolveConvergeConfig } from '../converge/config.js'
 
 /** 头注释支持的注释格式：block 是 JS 的 /** *\/，html 是 <!-- --> */
 export const COMMENT_STYLES = Object.freeze(['block', 'html'])
@@ -142,6 +143,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   quarantine: Object.freeze({ layout: 'nearby', dirName: '_deprecated', dir: null, base: null }),
   // 接口维度的规则（code-audit api 用）：没有默认值，各项目的请求写法不同，见 src/api/rules.js
   api: null,
+  // 架构收敛配置（code-converge 用）：可选，不写时使用 src/converge/config.js 的默认值
+  converge: null,
   // 菜单划分（api 的「使用菜单」用）：哪些文件属于哪个菜单，默认没有；可以由模型读路由和权限树生成
   menus: Object.freeze([])
 })
@@ -328,6 +331,14 @@ export function resolveConfig(overrides = {}) {
     })
   }
 
+  if (config.converge !== null) {
+    try {
+      resolveConvergeConfig(config.converge)
+    } catch (e) {
+      errors.push(e.message)
+    }
+  }
+
   if (errors.length > 0) throw new Error(`配置有误：\n- ${errors.join('\n- ')}`)
 
   return Object.freeze({
@@ -352,6 +363,7 @@ export function resolveConfig(overrides = {}) {
     branches: Object.freeze({ ...config.branches, ignore: Object.freeze([...config.branches.ignore]) }),
     quarantine: Object.freeze({ ...config.quarantine }),
     api: config.api === null ? null : deepFreeze(structuredClone(config.api)),
+    converge: config.converge === null ? null : deepFreeze({ ...config.converge }),
     menus: deepFreeze(structuredClone(config.menus))
   })
 }

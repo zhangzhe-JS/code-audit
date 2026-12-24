@@ -1,0 +1,124 @@
+/**
+ * 维度二：跨业务域私有文件偷调检测（Cross-feature Import）
+ *
+ * 消费 ast-imports.js（oxc-parser AST 提取）的 refsByTarget：
+ * - 当业务域 A 的文件直接 import 业务域 B 的私有文件（非 shared / global）时，全量记为跨业务域引用
+ * - 汇总被 >= hotTargetMinFeatures 个外部业务域引用的热点私有文件，作为“下沉至公共目录”置顶候选
+ */
+import { extractAstImports } from './ast-imports.js'
+
+/**
+ * @param {object} opts
+ * @param {{path: string, content: string}[]} opts.files
+ * @param {Record<string, string>} [opts.aliases]
+ * @param {(file: string) => {scope: string, feature: string|null}} opts.ownerOf
+ * @param {number} [opts.hotTargetMinFeatures]
+ * @param {number} [opts.auditSampleSize]
+ * @param {ReturnType<typeof extractAstImports>} [opts.astImports] 可传入已算好的 AST 依赖结果避免重复解析
+ */
+export function analyzeCrossFeature({
+  files,
+  aliases = {},
+  ownerOf,
+  hotTargetMinFeatures = 2,
+  auditSampleSize = 5,
+  astImports = null
+}) {
+  const ast = astImports ?? extractAstImports({ files, aliases, auditSampleSize })
+  const importRefs = ast.refsByTarget
+
+  const edges = []
+  for (const [target, refs] of importRefs) {
+    const targetOwner = ownerOf(target)
+    if (targetOwner.scope !== 'feature' || !targetOwner.feature) continue
+    for (const { from, line, kind } of refs) {
+      const fromOwner = ownerOf(from)
+      if (fromOwner.scope !== 'feature' || !fromOwner.feature) continue
+      if (fromOwner.feature === targetOwner.feature) continue
+      edges.push({
+        from,
+        line,
+        kind: kind ?? 'import',
+        fromFeature: fromOwner.feature,
+        target,
+        targetFeature: targetOwner.feature
+      })
+    }
+  }
+
+  edges.sort((a, b) =>
+    a.fromFeature.localeCompare(b.fromFeature) ||
+    a.targetFeature.localeCompare(b.targetFeature) ||
+    a.from.localeCompare(b.from) ||
+    a.line - b.line
+  )
+
+  const pairMap = new Map()
+  for (const e of edges) {
+    const key = `${e.fromFeature} -> ${e.targetFeature}`
+    const group = pairMap.get(key) ?? {
+      fromFeature: e.fromFeature,
+      targetFeature: e.targetFeature,
+      edgeCount: 0,
+      uniqueTargets: new Set(),
+      edges: []
+    }
+    group.edgeCount++
+    group.uniqueTargets.add(e.target)
+    group.edges.push(e)
+    pairMap.set(key, group)
+  }
+  const byPair = [...pairMap.values()]
+    .map((g) => ({
+      fromFeature: g.fromFeature,
+      targetFeature: g.targetFeature,
+      edgeCount: g.edgeCount,
+      uniqueTargetCount: g.uniqueTargets.size,
+      edges: g.edges
+    }))
+    .sort((a, b) => b.edgeCount - a.edgeCount || a.fromFeature.localeCompare(b.fromFeature))
+
+  const targetMap = new Map()
+  for (const e of edges) {
+    const item = targetMap.get(e.target) ?? {
+      target: e.target,
+      targetFeature: e.targetFeature,
+      externalFeatures: new Set(),
+      importers: new Set(),
+      edgeCount: 0
+    }
+    item.externalFeatures.add(e.fromFeature)
+    item.importers.add(`${e.from}:${e.line}`)
+    item.edgeCount++
+    targetMap.set(e.target, item)
+  }
+  const targetsRanked = [...targetMap.values()]
+    .map((t) => ({
+      target: t.target,
+      targetFeature: t.targetFeature,
+      externalFeatureCount: t.externalFeatures.size,
+      externalFeatures: [...t.externalFeatures].sort(),
+      edgeCount: t.edgeCount,
+      importers: [...t.importers].sort()
+    }))
+    .sort((a, b) => b.externalFeatureCount - a.externalFeatureCount || b.edgeCount - a.edgeCount || a.target.localeCompare(b.target))
+
+  const hotTargets = targetsRanked.filter((t) => t.externalFeatureCount >= hotTargetMinFeatures)
+
+  return {
+    engine: ast.engine,
+    options: { hotTargetMinFeatures },
+    summary: {
+      edgeCount: edges.length,
+      uniqueFromFiles: new Set(edges.map((e) => e.from)).size,
+      uniqueTargets: targetMap.size,
+      featurePairs: byPair.length,
+      hotTargetCount: hotTargets.length
+    },
+    blindSpots: ast.blindSpots,
+    hotTargets,
+    topTargets: targetsRanked.slice(0, 30),
+    byPair,
+    edges
+  }
+}
