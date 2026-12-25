@@ -33,12 +33,14 @@ function findFirstJson(dir, candidates) {
  * @param {object} opts
  * @param {string|null|undefined} opts.auditDir
  * @param {string} opts.project
+ * @param {string|null} [opts.expectedCommit] 当前扫描的完整提交号；若产物带 project.rev 且不一致则拒绝误用过期结论
  */
-export function loadAuditEvidence({ auditDir, project }) {
+export function loadAuditEvidence({ auditDir, project, expectedCommit = null }) {
   const empty = {
     enabled: false,
     auditDir: auditDir ?? null,
     loadedSources: [],
+    staleSources: [],
     deadFiles: new Map(),
     fileToEndpoints: new Map(),
     featureApiStats: new Map()
@@ -46,9 +48,23 @@ export function loadAuditEvidence({ auditDir, project }) {
   if (!auditDir) return empty
 
   const loadedSources = []
+  const staleSources = []
   const deadFiles = new Map()
   const fileToEndpoints = new Map()
   const featureApiStats = new Map()
+
+  const isStale = (artifact) => {
+    const rev = artifact?.data?.project?.rev
+    if (expectedCommit && typeof rev === 'string' && rev.length >= 7 && rev !== expectedCommit) {
+      staleSources.push({
+        name: artifact.name,
+        artifactRev: rev,
+        expectedRev: expectedCommit
+      })
+      return true
+    }
+    return false
+  }
 
   // 1. 优先读取 verified.json，其次 files.json
   const filesArtifact = findFirstJson(auditDir, [
@@ -58,7 +74,7 @@ export function loadAuditEvidence({ auditDir, project }) {
     'files.json',
     'candidates.json'
   ])
-  if (filesArtifact?.data && Array.isArray(filesArtifact.data.items)) {
+  if (filesArtifact?.data && Array.isArray(filesArtifact.data.items) && !isStale(filesArtifact)) {
     loadedSources.push(filesArtifact.name)
     for (const item of filesArtifact.data.items) {
       if (item.kind !== 'file' || !item.target) continue
@@ -76,7 +92,7 @@ export function loadAuditEvidence({ auditDir, project }) {
     `${project}.api.json`,
     'api.json'
   ])
-  if (apiArtifact?.data && Array.isArray(apiArtifact.data.endpoints)) {
+  if (apiArtifact?.data && Array.isArray(apiArtifact.data.endpoints) && !isStale(apiArtifact)) {
     loadedSources.push(apiArtifact.name)
     const addEp = (file, key) => {
       if (!file || !key) return
@@ -108,6 +124,7 @@ export function loadAuditEvidence({ auditDir, project }) {
     enabled: loadedSources.length > 0,
     auditDir,
     loadedSources,
+    staleSources,
     deadFiles,
     fileToEndpoints,
     featureApiStats

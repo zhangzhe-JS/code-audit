@@ -11,22 +11,92 @@
  */
 import { posix } from 'node:path'
 import { SFC_EXTENSIONS, scriptOnly } from '../collect/source-text.js'
+import { templateOnly } from '../collect/global-components.js'
 import { stripComments } from '../collect/strip-comments.js'
 import { globToRegExp } from '../collect/glob-imports.js'
 
 const DATA_ONLY_PATH_RE = /(?:^|\/)(?:constants?|enums?|types?|typings|i18n|locales?|mocks?|styles?|assets|icons?|config)\b|\.(?:constants?|enum|types?|d)\.[jt]s$/i
-const SPECIAL_FRAGMENT_RE = /(?:mixin|adapter|helper|codec|mapper|payload|formatter|hook|composable)/i
+const ROUTER_OR_REGISTRY_PARENT_RE = /(?:^|\/)(?:router|routers|routes|plugins?|directives?|bootstrap)\//i
+const GLOBAL_COMP_INDEX_RE = /(?:^|\/)components\/index\.[mc]?[jt]sx?$/i
+const SPECIAL_FRAGMENT_RE = /(?:^|\/).*(?:mixin|adapter|helper|codec|mapper|payload|formatter|hook|composable)/i
 const HOOK_FILE_RE = /(?:^|\/)use[A-Z][^/]*\.[jt]sx?$/
 const INDEX_BASENAME_RE = /^index\.[a-z]+$/i
 
-function countNonEmptyLines(content) {
+function countNonEmptyTextLines(text) {
   let count = 0
-  for (const line of content.split(/\r?\n/)) {
-    const t = line.trim()
-    if (!t || t.startsWith('//') || t.startsWith('/*') || t.startsWith('*') || t === '*/') continue
-    count++
+  for (const line of text.split(/\r?\n/)) {
+    if (line.trim()) count++
   }
   return count
+}
+
+/** 统计真实有效代码行数：去注释，且单文件组件自动剥离 <style> 样式块，防止大段 CSS 扭曲逻辑体积判断 */
+function countEffectiveCodeLines(filePath, content) {
+  if (SFC_EXTENSIONS.some((e) => filePath.endsWith(e))) {
+    const tpl = templateOnly(content)
+    const script = stripComments(scriptOnly(content))
+    return countNonEmptyTextLines(tpl) + countNonEmptyTextLines(script)
+  }
+  return countNonEmptyTextLines(stripComments(content))
+}
+
+/** 用 AST 精确判定函数体是否仅把入参原样透传给已导入的函数（不构造对象/数组配置，避免误伤 defineStore / schema 工厂） */
+function isPurePassThroughProgram(program) {
+  const body = program?.body ?? []
+  if (body.length === 0) return false
+  const importedLocals = new Set()
+  let exportedCount = 0
+
+  const isForwardedCall = (expr) => {
+    if (!expr || expr.type !== 'CallExpression') return false
+    const isImportedCallee = expr.callee?.type === 'Identifier' && importedLocals.has(expr.callee.name)
+    if (!isImportedCallee) return false
+    return (expr.arguments ?? []).every((arg) =>
+      arg.type === 'Identifier' ||
+      (arg.type === 'SpreadElement' && arg.argument?.type === 'Identifier')
+    )
+  }
+
+  const isPassThroughFn = (fnNode) => {
+    if (!fnNode || (fnNode.type !== 'ArrowFunctionExpression' && fnNode.type !== 'FunctionExpression' && fnNode.type !== 'FunctionDeclaration')) {
+      return false
+    }
+    if (fnNode.body?.type === 'CallExpression') return isForwardedCall(fnNode.body)
+    if (fnNode.body?.type === 'BlockStatement' && fnNode.body.body?.length === 1 && fnNode.body.body[0].type === 'ReturnStatement') {
+      return isForwardedCall(fnNode.body.body[0].argument)
+    }
+    return false
+  }
+
+  for (const stmt of body) {
+    if (stmt.type === 'ImportDeclaration') {
+      for (const s of stmt.specifiers ?? []) {
+        if (s.local?.name) importedLocals.add(s.local.name)
+      }
+      continue
+    }
+    if (stmt.type === 'ExportDefaultDeclaration') {
+      exportedCount++
+      const decl = stmt.declaration
+      if (decl?.type === 'Identifier' && importedLocals.has(decl.name)) continue
+      if (isPassThroughFn(decl)) continue
+      return false
+    }
+    if (stmt.type === 'ExportNamedDeclaration' && stmt.declaration) {
+      const decl = stmt.declaration
+      if (decl.type === 'FunctionDeclaration' && isPassThroughFn(decl)) {
+        exportedCount++
+        continue
+      }
+      if (decl.type === 'VariableDeclaration' && decl.declarations?.length > 0 && decl.declarations.every((d) => isPassThroughFn(d.init))) {
+        exportedCount += decl.declarations.length
+        continue
+      }
+      return false
+    }
+    return false
+  }
+  return exportedCount > 0 && exportedCount <= 2
 }
 
 function classifyRole(filePath) {
@@ -40,7 +110,7 @@ function classifyRole(filePath) {
 }
 
 /** 轻量判断是否为纯透传/空壳转发文件 */
-function detectThinWrapper({ path, content, effectiveLines, maxLines, outgoingCount }) {
+function detectThinWrapper({ path, content, effectiveLines, maxLines, outgoingCount, program = null }) {
   if (effectiveLines > maxLines) return null
   if (INDEX_BASENAME_RE.test(posix.basename(path))) return null
   if (DATA_ONLY_PATH_RE.test(path)) return null
@@ -52,10 +122,9 @@ function detectThinWrapper({ path, content, effectiveLines, maxLines, outgoingCo
     const script = scriptOnly(content)
     const hasLogic = /\b(?:methods|computed|watch|data\s*\(|created\s*\(|mounted\s*\(|setup\s*\(|mixins\s*:|emits\s*:|props\s*:|defineProps|defineEmits|ref\s*\(|reactive\s*\(|computed\s*\(|provide\s*\(|inject\s*\(|onMounted\s*\(|onBeforeMount\s*\(|watchEffect\s*\(|useStore\s*\(|useRouter\s*\()\b/.test(script)
     if (hasLogic) return null
-    const tplMatch = content.match(/<template\b[^>]*>([\s\S]*?)<\/template>/i)
-    const tplBody = tplMatch ? tplMatch[1] : ''
+    const tplBody = templateOnly(content)
     if (/\bv-(?:if|else-if|else|for|show)\b/.test(tplBody)) return null
-    const tplLines = countNonEmptyLines(tplBody)
+    const tplLines = countNonEmptyTextLines(tplBody)
     if (tplLines > 0 && tplLines <= 10) {
       return { reason: `纯透传壳组件（仅 ${effectiveLines} 行，无自身状态/方法，仅包了一层子组件）` }
     }
@@ -72,13 +141,9 @@ function detectThinWrapper({ path, content, effectiveLines, maxLines, outgoingCo
     return { reason: `纯转发文件（仅 ${effectiveLines} 行，原样 re-export 另一个文件）` }
   }
 
-  // 单行/极短透传函数包装（只有 import + 1~2 个单行 return 转发）
-  const hasControlFlow = /\b(?:if|for|while|switch|try|catch|new\s+Promise|class)\b/.test(stripped)
-  if (!hasControlFlow && outgoingCount === 1 && effectiveLines <= 12 && /\bexport\b/.test(stripped)) {
-    const returnMatches = stripped.match(/\breturn\b/g) ?? []
-    if (returnMatches.length <= 1 && !/\?\s*[^:]+\s*:/.test(stripped)) {
-      return { reason: `极薄包装层（仅 ${effectiveLines} 行，无分支逻辑，疑似单层透传）` }
-    }
+  // 基于 AST 精确判定纯入参透传包装（避免把 defineStore、表单 Schema、预配置工厂误判为空壳）
+  if (outgoingCount === 1 && effectiveLines <= 12 && program && isPurePassThroughProgram(program)) {
+    return { reason: `极薄透传包装层（仅 ${effectiveLines} 行，仅原样转发入参至下游函数）` }
   }
 
   return null
@@ -98,6 +163,7 @@ export function analyzeOverFragmentation({
   files,
   refsByTarget,
   outgoing,
+  parsedPrograms = null,
   ownerOf,
   config = {},
   convergeConfig,
@@ -118,6 +184,13 @@ export function analyzeOverFragmentation({
       .flatMap((m) => m.files.map(globToRegExp))
   ]
   const isMenuEntry = (filePath) => menuEntryRes.some((re) => re.test(filePath))
+  const liveImportersOf = (target) => [
+    ...new Set(
+      (refsByTarget.get(target) ?? [])
+        .filter((r) => !deadFiles?.get(r.from)?.confirmedDead)
+        .map((r) => r.from)
+    )
+  ]
 
   const singleUseFiles = []
   const thinWrappers = []
@@ -129,13 +202,9 @@ export function analyzeOverFragmentation({
     if (owner.scope === 'global') continue
     if (isMenuEntry(path)) continue
 
-    const effectiveLines = countNonEmptyLines(content)
-    const refs = refsByTarget.get(path) ?? []
-    const uniqueImporters = [...new Set(
-      refs
-        .filter((r) => !deadFiles?.get(r.from)?.confirmedDead)
-        .map((r) => r.from)
-    )]
+    const effectiveLines = countEffectiveCodeLines(path, content)
+    const liveRefs = (refsByTarget.get(path) ?? []).filter((r) => !deadFiles?.get(r.from)?.confirmedDead)
+    const uniqueImporters = [...new Set(liveRefs.map((r) => r.from))]
     const outCount = outgoing.get(path)?.size ?? 0
     const role = classifyRole(path)
 
@@ -145,7 +214,8 @@ export function analyzeOverFragmentation({
       content,
       effectiveLines,
       maxLines: thinWrapperMaxLines,
-      outgoingCount: outCount
+      outgoingCount: outCount,
+      program: parsedPrograms?.get(path)?.program ?? null
     })
     if (wrapper) {
       thinWrappers.push({
@@ -172,6 +242,20 @@ export function analyzeOverFragmentation({
     if (!isMicro && !isSingleUseSpecial) continue
 
     const parent = uniqueImporters[0]
+    // 排除被路由配置表、全局插件/指令/全局组件注册器挂载的页面或组件（不能反向内联合并进路由表/注册器）
+    const parentOwner = ownerOf(parent)
+    if (
+      parentOwner.scope === 'global' ||
+      ROUTER_OR_REGISTRY_PARENT_RE.test(parent) ||
+      GLOBAL_COMP_INDEX_RE.test(parent)
+    ) {
+      continue
+    }
+    // 排除由对外 Barrel（如 Form/index.js 被多处使用）通过 re-export 暴露的子组件/子模块
+    if (liveRefs.length > 0 && liveRefs.every((r) => r.kind === 'reexport')) {
+      const barrelImporters = liveImportersOf(parent)
+      if (barrelImporters.length !== 1) continue
+    }
     const sameDir = posix.dirname(parent) === posix.dirname(path)
     const item = {
       file: path,

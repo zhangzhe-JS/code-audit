@@ -9,13 +9,16 @@
  * 5. 多源交叉印证 + A / B / C 证据分级 + AI 语义裁决队列（Top 10）
  */
 import { readFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, join, posix } from 'node:path'
 import { DEFAULT_CONFIG, isQuarantinedPath } from '../core/config.js'
 import { createSnapshot } from '../collect/snapshot.js'
+import { stripComments } from '../collect/strip-comments.js'
+import { git } from '../history/git.js'
 import { resolveConvergeConfig } from './config.js'
 import { extractAstImports } from './ast-imports.js'
 import { createFeatureOwner } from './feature-ownership.js'
 import { analyzeCrossFeature } from './cross-feature.js'
+import { analyzeCircularDeps } from './circular-deps.js'
 import { analyzeOverFragmentation } from './over-fragmentation.js'
 import { analyzeDuplicateFunctions } from './duplicate-functions.js'
 import { analyzeCochange } from './cochange.js'
@@ -23,6 +26,37 @@ import { loadAuditEvidence } from './audit-evidence.js'
 import { correlateEvidence } from './correlate.js'
 
 const globs = (list) => (list ?? []).map((p) => `:(glob)${p}`)
+const TSCONFIG_CANDIDATES = ['tsconfig.json', 'tsconfig.app.json', 'jsconfig.json']
+
+/** 未显式配置 aliases 时，尝试从 tsconfig / jsconfig 的 compilerOptions.paths 兜底提取单目标路径别名 */
+function inferAliasesFromTsconfig(snap, extractPrefix) {
+  const found = snap.list(TSCONFIG_CANDIDATES)
+  if (found.length === 0) return {}
+  snap.extract(found)
+  const inferred = {}
+  for (const file of found) {
+    try {
+      const raw = readFileSync(join(snap.dir, extractPrefix, file), 'utf8')
+      const cleaned = stripComments(raw).replace(/,\s*([}\]])/g, '$1')
+      const json = JSON.parse(cleaned)
+      const baseUrl = typeof json?.compilerOptions?.baseUrl === 'string' ? json.compilerOptions.baseUrl : '.'
+      const paths = json?.compilerOptions?.paths
+      if (!paths || typeof paths !== 'object') continue
+      for (const [pat, targets] of Object.entries(paths)) {
+        if (!pat.endsWith('/*') || !Array.isArray(targets) || typeof targets[0] !== 'string' || !targets[0].endsWith('/*')) continue
+        const key = pat.slice(0, -2)
+        if (!key || key.includes('*') || key in inferred) continue
+        const targetDir = posix.normalize(posix.join(baseUrl, targets[0].slice(0, -2))).replace(/\/+$/, '').replace(/^\.\//, '')
+        if (targetDir && targetDir !== '.' && !targetDir.startsWith('..') && !targetDir.startsWith('/')) {
+          inferred[key] = targetDir
+        }
+      }
+    } catch {
+      // tsconfig 含复杂语法或继承时静默跳过，交由未解析别名告警兜底
+    }
+  }
+  return inferred
+}
 
 /**
  * @param {object} opts
@@ -38,11 +72,23 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
   const convergeConfig = resolveConvergeConfig(config.converge ?? null, converge)
   const byExt = (f) => config.extensions.some((e) => f.endsWith(e))
 
+  // 兼容 Monorepo 子目录运行：git checkout-index 按 Git 顶层路径写入临时目录，需拼上子目录前缀
+  const repoPrefix = git(root, ['rev-parse', '--show-prefix'])
   const snap = createSnapshot(root, rev)
   try {
     const allSources = snap.list(config.sourceRoots).filter(byExt)
     const testFiles = new Set(snap.list(globs(config.testEntries)))
     const ignored = new Set(snap.list(globs(config.scanIgnore)))
+
+    // unplugin-vue-components / unplugin-auto-import 默认将 .d.ts 生成在项目根目录或 types/ 下，不能只扫 sourceRoots
+    const dtsSpecs = [
+      ':(glob)*.d.ts',
+      ':(glob)types/**/*.d.ts',
+      ':(glob)typings/**/*.d.ts',
+      ...config.sourceRoots.map((r) => `:(glob)${r}/**/*.d.ts`)
+    ]
+    const declarationPaths = [...new Set(snap.list(dtsSpecs))]
+      .filter((f) => !ignored.has(f) && !isQuarantinedPath(f, config))
 
     const activeSources = allSources.filter((f) => {
       if (f.endsWith('.d.ts')) return false
@@ -51,16 +97,29 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
       return true
     })
 
-    snap.extract(activeSources)
+    const effectiveAliases = Object.keys(config.aliases ?? {}).length > 0
+      ? config.aliases
+      : inferAliasesFromTsconfig(snap, repoPrefix)
+    const effectiveConfig = effectiveAliases === config.aliases
+      ? config
+      : { ...config, aliases: effectiveAliases }
+
+    snap.extract([...activeSources, ...declarationPaths])
     const fileContents = activeSources.map((path) => ({
       path,
-      content: readFileSync(join(snap.dir, path), 'utf8')
+      content: readFileSync(join(snap.dir, repoPrefix, path), 'utf8')
+    }))
+    const declarationFiles = declarationPaths.map((path) => ({
+      path,
+      content: readFileSync(join(snap.dir, repoPrefix, path), 'utf8')
     }))
 
-    // 1. AST 静态依赖提取（仅解析一次，同时供跨业务域与多源印证复用）
+    // 1. AST 静态依赖提取（含全局组件、自动导入、import.meta.glob 与 <script src>，供全维度复用）
     const astImports = extractAstImports({
       files: fileContents,
-      aliases: config.aliases,
+      declarationFiles,
+      extensions: effectiveConfig.extensions,
+      aliases: effectiveAliases,
       auditSampleSize: convergeConfig.auditSampleSize
     })
 
@@ -69,22 +128,35 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
       files: activeSources,
       fileContents,
       astImports,
-      config,
+      config: effectiveConfig,
       sharedSegments: convergeConfig.sharedSegments
     })
     const ownership = summarize(activeSources)
 
-    // 2.5 加载已有 code-audit 产物（供过度拆分、重复函数与多源证据分级共用，过滤死代码噪音）
-    const auditEvidence = loadAuditEvidence({ auditDir, project: projectName })
+    // 2.5 加载已有 code-audit 产物（校验提交号一致性，避免过期死代码结论误导当前扫描）
+    const auditEvidence = loadAuditEvidence({
+      auditDir,
+      project: projectName,
+      expectedCommit: snap.commit
+    })
 
-    // 3. 跨业务域私有引用
+    // 3. 跨业务域私有引用（热点统计自动排除已确认死代码）
     const crossFeature = analyzeCrossFeature({
       files: fileContents,
-      aliases: config.aliases,
+      aliases: effectiveAliases,
       ownerOf,
       hotTargetMinFeatures: convergeConfig.hotTargetMinFeatures,
       auditSampleSize: convergeConfig.auditSampleSize,
-      astImports
+      astImports,
+      deadFiles: auditEvidence.deadFiles
+    })
+
+    // 3.5 循环依赖检测（Tarjan SCC + 最短代表环，仅走同步静态加载边，真 re-export barrel 判定）
+    const circularDeps = analyzeCircularDeps({
+      outgoing: astImports.syncOutgoing ?? astImports.outgoing,
+      refsByTarget: astImports.refsByTarget,
+      ownerOf,
+      deadFiles: auditEvidence.deadFiles
     })
 
     // 4. 过度拆分 / 一次性碎文件 / 空壳转发层（P0-b）
@@ -92,8 +164,9 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
       files: fileContents,
       refsByTarget: astImports.refsByTarget,
       outgoing: astImports.outgoing,
+      parsedPrograms: astImports.engine === 'oxc-parser' ? astImports.parsedPrograms : null,
       ownerOf,
-      config,
+      config: effectiveConfig,
       convergeConfig,
       deadFiles: auditEvidence.deadFiles
     })
@@ -116,25 +189,30 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
       convergeConfig
     })
 
-    // 7. 多源交叉印证（A / B / C 分级）
+    // 7. 多源交叉印证（A / B / C 分级 + 跨维度 Top 10 优先行动队列）
     const evidence = correlateEvidence({
       crossFeature,
+      circularDeps,
+      overFragmentation,
+      duplicateFunctions,
       cochange: cochangeResult,
       outgoing: astImports.outgoing,
       auditEvidence
     })
 
     return {
-      version: 5,
+      version: 6,
       tool: 'code-converge',
-      stage: 'P0-abc',
+      stage: 'P1-precision',
       project: projectName,
       commit: snap.commit,
       shortCommit: snap.commit.slice(0, config.shortHashLength ?? 8),
       generatedAt: new Date().toISOString(),
       engines: {
         ast: astImports.engine,
-        auditSources: evidence.auditSources
+        implicitRefs: astImports.implicitStats,
+        auditSources: evidence.auditSources,
+        staleAuditSources: auditEvidence.staleSources
       },
       summary: {
         activeSourceFiles: activeSources.length,
@@ -142,6 +220,8 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
         ownershipCounts: ownership.counts,
         crossFeatureEdges: crossFeature.summary.edgeCount,
         crossFeatureHotTargets: crossFeature.summary.hotTargetCount,
+        circularCycles: circularDeps.summary.cycleCount,
+        crossFeatureCircularCycles: circularDeps.summary.crossFeatureCycleCount,
         singleUseFiles: overFragmentation.summary.singleUseCount,
         fragmentedParents: overFragmentation.summary.fragmentedParentCount,
         thinWrappers: overFragmentation.summary.thinWrapperCount,
@@ -166,6 +246,7 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
       },
       ownership,
       crossFeature,
+      circularDeps,
       overFragmentation,
       duplicateFunctions,
       cochange: cochangeResult,

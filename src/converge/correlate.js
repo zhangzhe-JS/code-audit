@@ -48,36 +48,42 @@ function pairKey(a, b) {
  * 执行多源交叉印证与证据分级
  * @param {object} opts
  * @param {object} opts.crossFeature
+ * @param {object|null} [opts.circularDeps]
+ * @param {object|null} [opts.overFragmentation]
+ * @param {object|null} [opts.duplicateFunctions]
  * @param {object} opts.cochange
  * @param {Map<string, Set<string>>} opts.outgoing
  * @param {object} opts.auditEvidence
  */
-export function correlateEvidence({ crossFeature, cochange, outgoing, auditEvidence }) {
+export function correlateEvidence({
+  crossFeature,
+  circularDeps = null,
+  overFragmentation = null,
+  duplicateFunctions = null,
+  cochange,
+  outgoing,
+  auditEvidence
+}) {
   const { deadFiles, fileToEndpoints, featureApiStats } = auditEvidence
 
   const cochangeByPair = new Map()
-  const cochangeFeaturePairs = new Set()
   for (const p of cochange.pairs) {
     cochangeByPair.set(pairKey(p.fileA, p.fileB), p)
-    if (p.crossFeature && p.tier !== 'weak' && p.featureA && p.featureB) {
-      cochangeFeaturePairs.add(pairKey(p.featureA, p.featureB))
-    }
   }
 
   const hotTargetSet = new Set(crossFeature.hotTargets.map((t) => t.target))
 
   // 1. 为跨业务域私有引用边打证据等级（A / B / C）
+  // 仅在该具体文件对存在直接共变、共用接口或目标已被多个活业务域共用时才升为 A 级，不用宽泛的“同业务域其他文件共变”连坐升级
   const gradedEdges = crossFeature.edges.map((e) => {
     const deadFrom = deadFiles.get(e.from)
     const deadTarget = deadFiles.get(e.target)
     const directCochange = cochangeByPair.get(pairKey(e.from, e.target)) ?? null
-    const featurePairCochanged = cochangeFeaturePairs.has(pairKey(e.fromFeature, e.targetFeature))
     const isHotTarget = hotTargetSet.has(e.target)
     const sharedApis = sharedEndpointsOf(e.from, e.target, fileToEndpoints)
 
     const evidenceTags = ['AST静态引用']
     if (directCochange && directCochange.tier !== 'weak') evidenceTags.push(`Git共变(${directCochange.cochanges}次)`)
-    else if (featurePairCochanged) evidenceTags.push('同业务域对存在Git共变')
     if (isHotTarget) evidenceTags.push('被多业务域共享引用')
     if (sharedApis.length > 0) evidenceTags.push(`共用接口(${sharedApis.length})`)
     if (deadFrom?.confirmedDead) evidenceTags.push(`引用方为死代码(${deadFrom.status})`)
@@ -88,7 +94,6 @@ export function correlateEvidence({ crossFeature, cochange, outgoing, auditEvide
       grade = 'C'
     } else if (
       (directCochange && directCochange.tier !== 'weak') ||
-      featurePairCochanged ||
       isHotTarget ||
       sharedApis.length > 0
     ) {
@@ -148,63 +153,105 @@ export function correlateEvidence({ crossFeature, cochange, outgoing, auditEvide
     a.fileA.localeCompare(b.fileA)
   )
 
-  // 3. 浓缩 Top 10 A 级候选，作为「AI 语义裁决队列」
+  // 3. 浓缩 Top 10 A 级候选，覆盖全部核心维度，作为「优先行动 / AI 语义裁决队列」
   const aiReviewQueue = []
   const seenTargets = new Set()
+  const pushQueue = (item, dedupeKey) => {
+    if (aiReviewQueue.length >= 10) return false
+    if (dedupeKey && seenTargets.has(dedupeKey)) return false
+    if (dedupeKey) seenTargets.add(dedupeKey)
+    aiReviewQueue.push({ id: `R${aiReviewQueue.length + 1}`, grade: 'A', ...item })
+    return true
+  }
 
-  // 优先放：多业务域偷调的热点私有文件（建议评估下沉公共目录）
+  // 3.1 优先放：运行时循环依赖（最多先占 3 席，跨业务域优先）
+  let cycleSlots = 0
+  for (const c of circularDeps?.cycles ?? []) {
+    if (cycleSlots >= 3 || aiReviewQueue.length >= 10) break
+    const pushed = pushQueue({
+      kind: 'circular-dependency',
+      title: `${c.crossFeature ? '跨业务域' : '模块内'}循环依赖（${c.size} 个文件成环）`,
+      files: c.sampleCycle,
+      features: c.features,
+      evidence: [`AST循环依赖(${c.size}文件/${c.internalEdgeCount}边)`, c.crossFeature ? `涉及${c.features.length}个业务域` : '同域闭环'],
+      reviewQuestion: `查看最短闭环 ${c.sampleCycle.join(' → ')}，评估将共用契约/工具下沉或反转依赖方向以破环。`
+    }, `cycle:${c.id}`)
+    if (pushed) cycleSlots++
+  }
+
+  // 3.2 多业务域偷调的热点私有文件（最多先占 3 席）
+  let hotSlots = 0
   for (const t of crossFeature.hotTargets) {
-    if (aiReviewQueue.length >= 10) break
+    if (hotSlots >= 3 || aiReviewQueue.length >= 10) break
     if (deadFiles.get(t.target)?.confirmedDead) continue
-    aiReviewQueue.push({
-      id: `R${aiReviewQueue.length + 1}`,
-      grade: 'A',
+    const pushed = pushQueue({
       kind: 'promote-to-shared',
       title: `私有文件被 ${t.externalFeatureCount} 个外部业务域引用，评估下沉公共目录`,
       files: [t.target, ...t.importers.slice(0, 3).map((s) => s.split(':')[0])],
       features: [t.targetFeature, ...t.externalFeatures],
       evidence: [`AST跨业务域引用(${t.edgeCount}次)`, `涉及${t.externalFeatureCount}个外部域`],
       reviewQuestion: `确认 ${t.target} 是否已具备通用能力、无强绑定 ${t.targetFeature} 内部状态，若可解耦则下沉至公共目录。`
-    })
-    seenTargets.add(t.target)
+    }, t.target)
+    if (pushed) hotSlots++
   }
 
-  // 其次放：A 级跨业务域共变对（有静态引用或接口印证）
+  // 3.3 结构完全一致的跨文件克隆函数（最多先占 2 席）
+  let cloneSlots = 0
+  for (const c of duplicateFunctions?.clusters ?? []) {
+    if (cloneSlots >= 2 || aiReviewQueue.length >= 10) break
+    if (c.kind !== 'exact-clone') continue
+    const pushed = pushQueue({
+      kind: 'exact-clone',
+      title: `跨文件结构完全一致的克隆函数（${c.members.length} 处）`,
+      files: c.members.slice(0, 4).map((m) => `${m.file}:${m.line}`),
+      features: c.features,
+      evidence: [`AST结构一致(100%)`, `共${c.members.length}处克隆`],
+      reviewQuestion: `对比这 ${c.members.length} 处函数的空值/边界条件，若语义一致则抽取 1 份公共函数复用。`
+    }, `dup:${c.id}`)
+    if (pushed) cloneSlots++
+  }
+
+  // 3.4 被拆得最碎的父文件（最多先占 2 席）
+  let fragSlots = 0
+  for (const p of overFragmentation?.fragmentedParents ?? []) {
+    if (fragSlots >= 2 || aiReviewQueue.length >= 10) break
+    const pushed = pushQueue({
+      kind: 'fragmented-parent',
+      title: `父文件独占 ${p.childCount} 个一次性子文件（共 ${p.totalChildLines} 行）`,
+      files: [p.parent, ...p.children.slice(0, 3).map((c) => c.file)],
+      features: [p.feature].filter(Boolean),
+      evidence: [`独占${p.childCount}个一次性子文件`, `总计${p.totalChildLines}行`],
+      reviewQuestion: `评估将 ${p.parent} 下过薄的一次性子文件/Mixin 内联回收，降低改动跳转成本。`
+    }, `frag:${p.parent}`)
+    if (pushed) fragSlots++
+  }
+
+  // 3.5 A 级跨业务域共变对（有静态引用或接口印证）
   for (const p of gradedPairs) {
     if (aiReviewQueue.length >= 10) break
     if (p.grade !== 'A' || !p.crossFeature) continue
-    const key = pairKey(p.fileA, p.fileB)
-    if (seenTargets.has(key)) continue
-    seenTargets.add(key)
-    aiReviewQueue.push({
-      id: `R${aiReviewQueue.length + 1}`,
-      grade: 'A',
+    pushQueue({
       kind: 'cross-feature-coupling',
       title: `跨业务域多源耦合（${p.featureA} ↔ ${p.featureB}）`,
       files: [p.fileA, p.fileB],
       features: [p.featureA, p.featureB],
       evidence: p.evidenceTags,
       reviewQuestion: `精读这两个文件：是公共逻辑未抽离导致双边同步修改，还是存在不当的跨业务域依赖？`
-    })
+    }, pairKey(p.fileA, p.fileB))
   }
 
-  // 再补：高共变且有静态/接口印证的同域高频联动对（Top 剩余名额）
+  // 3.6 再补：高共变且有静态/接口印证的同域高频联动对（Top 剩余名额）
   for (const p of gradedPairs) {
     if (aiReviewQueue.length >= 10) break
     if (p.grade !== 'A' || p.crossFeature) continue
-    const key = pairKey(p.fileA, p.fileB)
-    if (seenTargets.has(key)) continue
-    seenTargets.add(key)
-    aiReviewQueue.push({
-      id: `R${aiReviewQueue.length + 1}`,
-      grade: 'A',
+    pushQueue({
       kind: 'high-cohesion-or-fragment',
       title: `同域高频强绑定（共变 ${p.cochanges} 次，${p.staticRelation === 'direct' ? '直接引用' : '间接/接口关联'}）`,
       files: [p.fileA, p.fileB],
       features: [p.featureA, p.featureB].filter(Boolean),
       evidence: p.evidenceTags,
       reviewQuestion: `精读这两个文件：属于合理分层，还是过度拆分/双胞胎变体导致每次需求都要同步改两边？`
-    })
+    }, pairKey(p.fileA, p.fileB))
   }
 
   const countGrades = (arr) => ({

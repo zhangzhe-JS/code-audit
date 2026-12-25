@@ -62,7 +62,7 @@ function buildTrendSentence(monthlyTrend, overallAvg) {
 }
 
 export function formatConvergeMarkdown(result, { showAll = false } = {}) {
-  const { project, shortCommit, generatedAt, engines, summary, ownership, crossFeature, overFragmentation, duplicateFunctions, cochange, evidence } = result
+  const { project, shortCommit, generatedAt, engines, summary, ownership, crossFeature, circularDeps, overFragmentation, duplicateFunctions, cochange, evidence } = result
   const opts = cochange.options
   const lines = []
 
@@ -73,9 +73,17 @@ export function formatConvergeMarkdown(result, { showAll = false } = {}) {
   const warnings = []
   if (summary.blindSpots.parseErrors > 0) warnings.push(`有 ${summary.blindSpots.parseErrors} 个文件代码解析失败`)
   if (summary.blindSpots.unassignedFiles > Math.max(5, totalFiles * 0.05)) warnings.push(`有 ${summary.blindSpots.unassignedFiles} 个文件没能分进业务模块`)
-  if (summary.blindSpots.unresolvedCodeImports > 10) warnings.push(`有 ${summary.blindSpots.unresolvedCodeImports} 处路径没解析出来，建议核对别名配置`)
+  if (summary.blindSpots.unresolvedCodeImports > 0) {
+    const hint = summary.blindSpots.unresolvedCodeImports > 10 ? '，建议核对 profile.aliases 或 tsconfig paths 配置' : ''
+    if (summary.blindSpots.unresolvedCodeImports > 10 || summary.blindSpots.unresolvedCodeImports >= Math.ceil(totalFiles * 0.2)) {
+      warnings.push(`有 ${summary.blindSpots.unresolvedCodeImports} 处本地/别名路径未解析成功${hint}`)
+    }
+  }
   if (clippedFeats >= 3) warnings.push(`有 ${clippedFeats} 条大功能提交因改文件超过 ${opts.effectiveMaxFiles} 个被跳过，如想纳入可调大 --max-files`)
   if (cochange.cleaning.truncatedByMaxCommits) warnings.push(`原始提交数已触达上限（${opts.maxCommits} 条），${opts.days > 0 ? `近 ${opts.days} 天` : '历史'}窗口可能未完整覆盖`)
+  if (engines.staleAuditSources?.length > 0) {
+    warnings.push(`外挂的 ${engines.staleAuditSources.map((s) => s.name).join('、')} 提交号与当前不一致，已跳过过期死代码结论`)
+  }
 
   const selfCheckLine = warnings.length === 0
     ? `✅ **扫描可信**：覆盖 ${coveragePct}% 的代码文件，0 解析报错，结论可直接参考。`
@@ -90,6 +98,7 @@ export function formatConvergeMarkdown(result, { showAll = false } = {}) {
   lines.push(`> ${selfCheckLine}`)
   lines.push('')
   lines.push(`**一句话看全局**（基于提交 \`${shortCommit}\`，共扫 **${summary.activeSourceFiles}** 个活代码文件、近 ${opts.days === 0 ? '全部' : `${opts.days} 天`} **${summary.cochangeAnalyzedCommits}** 次正常提交）：`)
+  lines.push(`- **运行时循环依赖**：**${summary.circularCycles ?? 0}** 组（其中 **${summary.crossFeatureCircularCycles ?? 0}** 组跨业务模块成环）`)
   lines.push(`- **建议搬到公共目录的私有文件**：**${summary.crossFeatureHotTargets}** 个（被多个其他业务模块借用）`)
   lines.push(`- **跨目录重复造轮子（疑似双胞胎函数）**：**${summary.duplicateFunctionClusters ?? 0}** 组（其中 **${summary.exactCloneGroups ?? 0}** 组结构完全一致，疑似直接复制粘贴/换变量名）`)
   lines.push(`- **疑似拆得过碎的一次性文件**：**${summary.singleUseFiles ?? 0}** 个（全仓只被 1 处引用；其中 **${summary.fragmentedParents ?? 0}** 个父文件独占 >= ${overFragmentation?.options?.fragmentedParentMinChildren ?? 3} 个一次性子文件，另有 **${summary.thinWrappers ?? 0}** 个空壳转发层）`)
@@ -97,6 +106,38 @@ export function formatConvergeMarkdown(result, { showAll = false } = {}) {
   lines.push(`- **老是绑在一起改的文件对**：重点关注 **${topCoupledPairs.length}** 组（已自动过滤掉格式化、合并分支和多语言噪音）`)
   lines.push(`- **平均每次改需求动几个文件**：**${summary.avgFilesPerCommit}** 个`)
   lines.push('')
+
+  // 优先行动清单（跨维度融合 Top 10）
+  if (evidence.aiReviewQueue.length > 0) {
+    lines.push(`## 优先行动清单（Top ${evidence.aiReviewQueue.length}，最值得先处理）`)
+    lines.push('')
+    lines.push('| 编号 | 问题描述 | 涉及文件 | 依据 |')
+    lines.push('|---|---|---|---|')
+    for (const item of evidence.aiReviewQueue) {
+      const filesText = item.files.slice(0, 3).map((f) => `\`${esc(f)}\``).join('<br>') + (item.files.length > 3 ? `<br>…共 ${item.files.length} 个` : '')
+      lines.push(`| ${item.id} | ${esc(item.title)} | ${filesText} | ${esc(item.evidence.join('、'))} |`)
+    }
+    lines.push('')
+  }
+
+  // 运行时循环依赖（有环时高亮展示）
+  if (circularDeps && circularDeps.cycles.length > 0) {
+    lines.push('## 零、运行时循环依赖（建议优先破环）')
+    lines.push('')
+    lines.push(`共发现 **${circularDeps.summary.cycleCount}** 组运行时循环依赖（共涉及 ${circularDeps.summary.totalFilesInCycles} 个文件，已自动排除 TS \`import type\` 与异步 \`import()\` 懒加载）。循环依赖容易引发打包初始化顺序异常或模块强耦合：`)
+    lines.push('')
+    lines.push('| 编号 | 是否跨模块 | 文件数 | 最短闭环路径 | 建议破环切口 |')
+    lines.push('|---|---|---:|---|---|')
+    for (const c of circularDeps.cycles.slice(0, 15)) {
+      const tag = c.crossFeature ? `**是**（${esc(c.features.join(' / '))}）` : '否（同模块）'
+      const cycleText = c.sampleCycle.map((f) => `\`${esc(f)}\``).join(' → ')
+      const cutText = c.suggestedCut
+        ? `\`${esc(c.suggestedCut.from)}\` → \`${esc(c.suggestedCut.to)}\`（${esc(c.suggestedCut.reason)}）`
+        : '—'
+      lines.push(`| ${c.id} | ${tag} | ${c.size} | ${cycleText} | ${cutText} |`)
+    }
+    lines.push('')
+  }
 
   // 一、建议搬到公共目录的文件
   lines.push('## 一、这些私有文件大家都在用，建议搬到公共目录')
@@ -241,14 +282,23 @@ export function formatConvergeMarkdown(result, { showAll = false } = {}) {
 
   // 六、改动扩散趋势
   if (cochange.monthlyTrend.length > 0) {
+    const hasMega = cochange.monthlyTrend.some((m) => (m.megaCommits ?? 0) > 0)
     lines.push('## 六、代码是不是越改越散？（月度趋势）')
     lines.push('')
     lines.push(buildTrendSentence(cochange.monthlyTrend, summary.avgFilesPerCommit))
     lines.push('')
-    lines.push('| 月份 | 正常提交次数 | 平均每次改几个文件 |')
-    lines.push('|---|---:|---:|')
-    for (const m of cochange.monthlyTrend) {
-      lines.push(`| ${m.month} | ${m.commits} | ${m.avgFiles} |`)
+    if (hasMega) {
+      lines.push(`| 月份 | 正常提交次数 | 正常提交平均改动文件 | 超限大提交（>${opts.effectiveMaxFiles}文件） | 含大提交整体均值 |`)
+      lines.push('|---|---:|---:|---:|---:|')
+      for (const m of cochange.monthlyTrend) {
+        lines.push(`| ${m.month} | ${m.commits} | ${m.avgFiles} | ${m.megaCommits ?? 0} | ${m.rawAvgFiles ?? m.avgFiles} |`)
+      }
+    } else {
+      lines.push('| 月份 | 正常提交次数 | 平均每次改几个文件 |')
+      lines.push('|---|---:|---:|')
+      for (const m of cochange.monthlyTrend) {
+        lines.push(`| ${m.month} | ${m.commits} | ${m.avgFiles} |`)
+      }
     }
     lines.push('')
   }
@@ -300,8 +350,9 @@ export function formatConvergeMarkdown(result, { showAll = false } = {}) {
   lines.push('<details>')
   lines.push('<summary><strong>附录 B：扫描自检与盲区核对（怀疑结果不准或漏报时展开）</strong></summary>')
   lines.push('')
-  lines.push(`- **生成时间**：${generatedAt} ｜ **解析引擎**：\`${engines.ast}\` ｜ **复用 code-audit 产物**：${engines.auditSources.length > 0 ? engines.auditSources.join('、') : '未外挂'}`)
-  lines.push(`- **提交清洗**：原始 ${cochange.cleaning.totalRawCommits} 条 → 跳过噪音 ${cochange.cleaning.filteredNoiseSubject} 条 / 无源码 ${cochange.cleaning.filteredNoActiveFiles} 条 / 大提交（>${opts.effectiveMaxFiles}个文件）${cochange.cleaning.filteredMegaCommits} 条 → 最终纳入 ${cochange.cleaning.analyzedCommits} 条`)
+  const implicit = engines.implicitRefs ?? { globalComponentRefs: 0, autoImportRefs: 0, globImportRefs: 0 }
+  lines.push(`- **生成时间**：${generatedAt} ｜ **解析引擎**：\`${engines.ast}\` ｜ **隐式引用补全**：全局组件 ${implicit.globalComponentRefs ?? 0} 处 / 自动导入 ${implicit.autoImportRefs ?? 0} 处 / Glob 批量导入 ${implicit.globImportRefs ?? 0} 处 ｜ **复用 code-audit 产物**：${engines.auditSources.length > 0 ? engines.auditSources.join('、') : '未外挂'}`)
+  lines.push(`- **提交清洗**：原始 ${cochange.cleaning.totalRawCommits} 条（重命名衔接 ${cochange.cleaning.resolvedRenames ?? 0} 处）→ 跳过噪音 ${cochange.cleaning.filteredNoiseSubject} 条 / 无源码 ${cochange.cleaning.filteredNoActiveFiles} 条 / 大提交（>${opts.effectiveMaxFiles}个文件）${cochange.cleaning.filteredMegaCommits} 条 → 最终纳入 ${cochange.cleaning.analyzedCommits} 条`)
   lines.push(`- **未归属文件**：${ownership.unassignedFiles.length} 个${ownership.unassignedFiles.length > 0 ? `（${ownership.unassignedFiles.slice(0, 5).map((f) => `\`${f}\``).join('、')}${ownership.unassignedFiles.length > 5 ? '…' : ''}）` : ''}`)
   lines.push(`- **解析报错**：${crossFeature.blindSpots.parseErrorsCount} 个 ｜ **未解析本地路径**：${crossFeature.blindSpots.unresolvedCodeImportsCount} 处 ｜ **动态拼接 import**：${crossFeature.blindSpots.dynamicImportsCount} 处`)
   for (const s of crossFeature.blindSpots.unresolvedSamples) {

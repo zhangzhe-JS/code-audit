@@ -37,7 +37,7 @@ function summarizeSpread(counts) {
   }
 }
 
-/** 解析 git log --pretty=format:... --name-only 输出 */
+/** 解析 git log --pretty=format:... --name-status -M（兼容 --name-only）输出 */
 export function parseGitLogCommits(rawOutput) {
   const commits = []
   let current = null
@@ -46,9 +46,25 @@ export function parseGitLogCommits(rawOutput) {
       if (current) commits.push(current)
       const rest = line.slice(COMMIT_MARKER.length)
       const [hash, date, author, subject] = rest.split('\x1f')
-      current = { hash, date, author, subject: subject ?? '', files: [] }
+      current = { hash, date, author, subject: subject ?? '', files: [], changes: [] }
     } else if (current && line.trim() !== '') {
-      current.files.push(line.trim())
+      const parts = line.split('\t')
+      if (parts.length >= 3 && /^[RC]\d*$/.test(parts[0])) {
+        const status = parts[0][0]
+        const from = parts[1].trim()
+        const to = parts[2].trim()
+        current.changes.push({ status, from, to })
+        current.files.push(to)
+      } else if (parts.length >= 2 && /^[AMDTUXB]\d*$/.test(parts[0])) {
+        const status = parts[0][0]
+        const path = parts[1].trim()
+        current.changes.push({ status, path })
+        current.files.push(path)
+      } else {
+        const path = line.trim()
+        current.changes.push({ status: 'M', path })
+        current.files.push(path)
+      }
     }
   }
   if (current) commits.push(current)
@@ -182,7 +198,9 @@ export function analyzeCochange({
     '--no-merges',
     `--max-count=${cfg.maxCommits}`,
     `--pretty=format:${COMMIT_MARKER}%H%x1f%cs%x1f%an%x1f%s`,
-    '--name-only'
+    '--relative',
+    '--name-status',
+    '-M'
   ]
   if (cfg.days > 0) args.splice(3, 0, `--since=${cfg.days} days ago`)
 
@@ -200,6 +218,7 @@ export function analyzeCochange({
   const cleaning = {
     totalRawCommits: rawCommits.length,
     truncatedByMaxCommits: rawCommits.length >= cfg.maxCommits,
+    resolvedRenames: 0,
     filteredNoiseSubject: 0,
     filteredNoActiveFiles: 0,
     filteredMegaCommits: 0,
@@ -210,9 +229,34 @@ export function analyzeCochange({
 
   const noiseSubjectSamples = []
   const candidateCommits = []
+  // git log 按时间倒序（新 → 旧），维护 oldPath → 当前路径 的重命名映射，防止重命名前的历史共变断链
+  const renameMap = new Map()
+  const resolveCanonical = (p) => renameMap.get(p) ?? p
 
-  // 第一遍：过滤噪音提交与无源码提交，收集每条候选提交触达的有效源码文件
+  // 第一遍：先更新重命名映射，再过滤噪音提交与无源码提交，收集每条候选提交触达的当前有效源码文件
+  // 注意：同一提交内先用快照映射解析所有路径，再统一应用重命名与新建清理（A 状态表示文件在此提交新建，清理同名旧映射防止嫁接更早被删的同名旧文件）
   for (const commit of rawCommits) {
+    const resolvedPaths = []
+    const nextUpdates = []
+    const nextDeletes = []
+    for (const ch of commit.changes) {
+      if (ch.status === 'R') {
+        const canonical = resolveCanonical(ch.to)
+        if (ch.from !== ch.to) nextDeletes.push(ch.to)
+        nextUpdates.push([ch.from, canonical])
+        if (activeSet.has(canonical)) cleaning.resolvedRenames++
+        resolvedPaths.push(canonical)
+      } else if (ch.status === 'C') {
+        resolvedPaths.push(resolveCanonical(ch.to))
+      } else {
+        const canonical = resolveCanonical(ch.path)
+        if (ch.status === 'A') nextDeletes.push(ch.path)
+        resolvedPaths.push(canonical)
+      }
+    }
+    for (const p of nextDeletes) renameMap.delete(p)
+    for (const [from, canonical] of nextUpdates) renameMap.set(from, canonical)
+
     if (isNoiseSubject(commit.subject, cfg.noiseSubjectPatterns)) {
       cleaning.filteredNoiseSubject++
       if (noiseSubjectSamples.length < cfg.auditSampleSize) {
@@ -224,7 +268,7 @@ export function analyzeCochange({
       }
       continue
     }
-    const touched = [...new Set(commit.files)].filter((f) => activeSet.has(f)).sort()
+    const touched = [...new Set(resolvedPaths)].filter((f) => activeSet.has(f)).sort()
     if (touched.length === 0) {
       cleaning.filteredNoActiveFiles++
       continue
@@ -242,14 +286,24 @@ export function analyzeCochange({
 
   const allCounts = []
   const monthlyCounts = new Map()
+  const monthlyRawCounts = new Map()
+  const monthlyMegaCounts = new Map()
   const fileCommitCount = new Map()
   const pairCount = new Map()
   const megaCommits = []
 
-  // 第二遍：按 effectiveMaxFiles 截断大重构并统计共变
+  // 第二遍：按 effectiveMaxFiles 截断大重构并统计共变，同时保留截断前的月度原始分布防止“幸存者偏差”
   for (const { commit, touched } of candidateCommits) {
+    const month = (commit.date || '').slice(0, 7)
+    if (month) {
+      const rawList = monthlyRawCounts.get(month) ?? []
+      rawList.push(touched.length)
+      monthlyRawCounts.set(month, rawList)
+    }
+
     if (touched.length > effectiveMaxFiles) {
       cleaning.filteredMegaCommits++
+      if (month) monthlyMegaCounts.set(month, (monthlyMegaCounts.get(month) ?? 0) + 1)
       megaCommits.push({
         hash: commit.hash.slice(0, 8),
         date: commit.date,
@@ -261,7 +315,6 @@ export function analyzeCochange({
 
     cleaning.analyzedCommits++
     allCounts.push(touched.length)
-    const month = (commit.date || '').slice(0, 7)
     if (month) {
       const list = monthlyCounts.get(month) ?? []
       list.push(touched.length)
@@ -287,16 +340,30 @@ export function analyzeCochange({
     .slice(0, cfg.auditSampleSize)
 
   const { lowActivityRelaxed, tiers: effectiveTiers } = resolveEffectiveTiers(cfg, cleaning.analyzedCommits)
+  const effectiveCaptureCochanges = Math.min(
+    cfg.captureMinCochanges,
+    effectiveTiers.high.minCochanges,
+    effectiveTiers.watch.minCochanges,
+    effectiveTiers.high.crossFeatureMinCochanges,
+    effectiveTiers.watch.crossFeatureMinCochanges
+  )
+  const effectiveCaptureConfidence = Math.min(
+    cfg.captureMinConfidence,
+    effectiveTiers.high.minConfidence,
+    effectiveTiers.watch.minConfidence,
+    effectiveTiers.high.crossFeatureMinConfidence,
+    effectiveTiers.watch.crossFeatureMinConfidence
+  )
 
   const pairs = []
   for (const [key, cochanges] of pairCount) {
-    if (cochanges < cfg.captureMinCochanges) continue
+    if (cochanges < effectiveCaptureCochanges) continue
     const [fileA, fileB] = key.split('\0')
     const commitsA = fileCommitCount.get(fileA) ?? cochanges
     const commitsB = fileCommitCount.get(fileB) ?? cochanges
     const minCommits = Math.min(commitsA, commitsB)
     const confidence = cochanges / minCommits
-    if (confidence < cfg.captureMinConfidence) continue
+    if (confidence < effectiveCaptureConfidence) continue
 
     const jaccard = cochanges / (commitsA + commitsB - cochanges)
     const ownerA = ownerOf(fileA)
@@ -336,9 +403,18 @@ export function analyzeCochange({
   )
 
   const clusters = buildClusters(pairs, ownerOf)
-  const monthlyTrend = [...monthlyCounts.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([month, counts]) => ({ month, ...summarizeSpread(counts) }))
+  const allMonths = [...new Set([...monthlyCounts.keys(), ...monthlyRawCounts.keys()])].sort()
+  const monthlyTrend = allMonths.map((month) => {
+    const normal = summarizeSpread(monthlyCounts.get(month) ?? [])
+    const raw = summarizeSpread(monthlyRawCounts.get(month) ?? [])
+    return {
+      month,
+      ...normal,
+      megaCommits: monthlyMegaCounts.get(month) ?? 0,
+      rawCommits: raw.commits,
+      rawAvgFiles: raw.avgFiles
+    }
+  })
 
   const tierCounts = {
     high: pairs.filter((p) => p.tier === 'high').length,

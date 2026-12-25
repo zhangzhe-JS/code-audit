@@ -22,7 +22,8 @@ export function analyzeCrossFeature({
   ownerOf,
   hotTargetMinFeatures = 2,
   auditSampleSize = 5,
-  astImports = null
+  astImports = null,
+  deadFiles = null
 }) {
   const ast = astImports ?? extractAstImports({ files, aliases, auditSampleSize })
   const importRefs = ast.refsByTarget
@@ -53,8 +54,12 @@ export function analyzeCrossFeature({
     a.line - b.line
   )
 
+  // edges 全量保留供 correlate.js 打 C 级死代码标签（宽进），但模块对与热点目标聚合只统计活代码边（严出），防止死代码把普通文件捧成热点
+  const isDeadEdge = (e) => Boolean(deadFiles && (deadFiles.get(e.from)?.confirmedDead || deadFiles.get(e.target)?.confirmedDead))
+  const liveEdges = edges.filter((e) => !isDeadEdge(e))
+
   const pairMap = new Map()
-  for (const e of edges) {
+  for (const e of liveEdges) {
     const key = `${e.fromFeature} -> ${e.targetFeature}`
     const group = pairMap.get(key) ?? {
       fromFeature: e.fromFeature,
@@ -79,7 +84,7 @@ export function analyzeCrossFeature({
     .sort((a, b) => b.edgeCount - a.edgeCount || a.fromFeature.localeCompare(b.fromFeature))
 
   const targetMap = new Map()
-  for (const e of edges) {
+  for (const e of liveEdges) {
     const item = targetMap.get(e.target) ?? {
       target: e.target,
       targetFeature: e.targetFeature,

@@ -53,7 +53,11 @@ function inferConventionFeature(file, sourceRoots, containerDirs) {
       if (segs.length < 4) return null
       return `${top}/${segs[1]}/${segs[2]}`
     }
-    if (segs.length < 3) return null
+    if (segs.length === 2) {
+      // 直接位于 views/ 或 pages/ 下的单文件页面（如 src/views/Login.vue）按文件名归为独立页面域，避免落入 unassigned
+      const stem = segs[1].replace(/\.[a-z0-9]+$/i, '')
+      return stem ? `${top}/${stem}` : null
+    }
     return `${top}/${segs[1]}`
   }
   return null
@@ -120,6 +124,16 @@ export function createFeatureOwner({ files, fileContents = null, astImports = nu
     for (const c of FEATURE_CONTAINERS) containerDirs.add(`${root}/${c}`)
   }
 
+  const isSharedPath = (file) => {
+    for (const root of sourceRoots) {
+      const prefix = `${root}/`
+      if (!file.startsWith(prefix)) continue
+      const segs = file.slice(prefix.length).split('/')
+      if (segs.length >= 2 && sharedSet.has(segs[0])) return true
+    }
+    return false
+  }
+
   // 从 profile.menus 派生「目录 → 业务域」映射与「精确文件 → 业务域」映射
   const dirToNames = new Map()
   const exactRules = []
@@ -142,8 +156,8 @@ export function createFeatureOwner({ files, fileContents = null, astImports = nu
           featureDir = `${root}/${segs[0]}/${segs[1]}/${segs[2]}`
         }
       }
-      // 跳过容器目录本身（例如 src/views/admin/templateWrapper.vue 的父目录是 src/views/admin）
-      if (containerDirs.has(featureDir) || sourceRoots.includes(featureDir)) continue
+      // 跳过容器目录本身，且避免将公共目录（如 src/store/modules/order.js 的父目录 src/store/modules）整目录泛化为单一业务域
+      if (containerDirs.has(featureDir) || sourceRoots.includes(featureDir) || isSharedPath(`${featureDir}/_`)) continue
       const list = dirToNames.get(featureDir) ?? []
       list.push(m.name)
       dirToNames.set(featureDir, list)
@@ -190,12 +204,22 @@ export function createFeatureOwner({ files, fileContents = null, astImports = nu
           importedDirsByWrapper.set(r.from, set)
         }
       }
+      // 仅当某未登记特性目录只被唯一 1 个菜单的壳入口认领时才自动穿透；若多个不同菜单壳都只引它，说明它是多模块共用目录，不独占归属
+      const claimersByDir = new Map()
       for (const [wrapperPath, dirs] of importedDirsByWrapper) {
         if (dirs.size !== 1) continue
         const [onlyDir] = dirs
         if (dirToNames.has(onlyDir)) continue
         const menuName = wrapperMenuByFile.get(wrapperPath)
-        if (menuName) dirToNames.set(onlyDir, [menuName])
+        if (!menuName) continue
+        const claimers = claimersByDir.get(onlyDir) ?? new Set()
+        claimers.add(menuName)
+        claimersByDir.set(onlyDir, claimers)
+      }
+      for (const [onlyDir, claimers] of claimersByDir) {
+        if (claimers.size === 1) {
+          dirToNames.set(onlyDir, [[...claimers][0]])
+        }
       }
     }
   }
@@ -204,16 +228,6 @@ export function createFeatureOwner({ files, fileContents = null, astImports = nu
   const dirRules = [...dirToNames.entries()]
     .map(([dir, names]) => ({ dir, prefix: `${dir}/`, feature: mergeFeatureNames(names) }))
     .sort((a, b) => b.dir.length - a.dir.length)
-
-  const isSharedPath = (file) => {
-    for (const root of sourceRoots) {
-      const prefix = `${root}/`
-      if (!file.startsWith(prefix)) continue
-      const segs = file.slice(prefix.length).split('/')
-      if (segs.length >= 2 && sharedSet.has(segs[0])) return true
-    }
-    return false
-  }
 
   const cache = new Map()
 
@@ -232,25 +246,24 @@ export function createFeatureOwner({ files, fileContents = null, astImports = nu
       return res
     }
 
-    // 2. 共享公共目录
-    if (isSharedPath(file)) {
-      const res = { scope: 'shared', feature: null, source: 'shared' }
-      cache.set(file, res)
-      return res
-    }
-
-    // 3. profile 派生的独立业务域目录（同目录多菜单已合并，避免同目录内部误报）
+    // 2. profile 精确匹配规则（高于默认公共目录约定，例如团队显式把 src/store/modules/order.js 划归订单模块）
+    const exactHits = exactRules.filter((r) => r.res.some((re) => re.test(file))).map((r) => r.name)
+    // 若同时落在已合并的业务目录规则里，优先使用目录合并后的统一业务域名（如同目录下多菜单合并）
     const dirHit = dirRules.find((r) => file.startsWith(r.prefix) || file === r.dir)
     if (dirHit) {
       const res = { scope: 'feature', feature: dirHit.feature, source: 'profile-dir' }
       cache.set(file, res)
       return res
     }
-
-    // 4. profile 精确匹配的入口单文件（例如 src/views/admin/templateWrapper.vue）
-    const exactHits = exactRules.filter((r) => r.res.some((re) => re.test(file))).map((r) => r.name)
     if (exactHits.length > 0) {
       const res = { scope: 'feature', feature: mergeFeatureNames(exactHits), source: 'profile-exact' }
+      cache.set(file, res)
+      return res
+    }
+
+    // 3. 共享公共目录
+    if (isSharedPath(file)) {
+      const res = { scope: 'shared', feature: null, source: 'shared' }
       cache.set(file, res)
       return res
     }
