@@ -76,8 +76,25 @@ export const DEFAULT_CONVERGE_CONFIG = Object.freeze({
   // 噪音提交正则（支持 RegExp 或字符串）
   noiseSubjectPatterns: DEFAULT_NOISE_SUBJECT_PATTERNS,
   // 共变分析忽略路径正则（支持 RegExp 或字符串）
-  cochangeIgnorePatterns: DEFAULT_COCHANGE_IGNORE_PATTERNS
+  cochangeIgnorePatterns: DEFAULT_COCHANGE_IGNORE_PATTERNS,
+  // 项目级人工豁免白名单（命中项不会静默吞掉，会在报告附录 B 显式列出）
+  ignore: Object.freeze({
+    thinWrappers: Object.freeze([]),
+    singleUseFiles: Object.freeze([]),
+    crossFeature: Object.freeze([])
+  })
 })
+
+function isRelativeGlob(v) {
+  return (
+    typeof v === 'string' &&
+    v.trim() !== '' &&
+    !v.startsWith('/') &&
+    !v.startsWith('!') &&
+    !v.includes('\\') &&
+    !v.split('/').includes('..')
+  )
+}
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v)
@@ -132,13 +149,33 @@ export function resolveConvergeConfig(profileOverrides = null, cliOverrides = nu
     tiers: {
       high: { ...DEFAULT_CONVERGE_CONFIG.tiers.high },
       watch: { ...DEFAULT_CONVERGE_CONFIG.tiers.watch }
+    },
+    ignore: {
+      thinWrappers: [...DEFAULT_CONVERGE_CONFIG.ignore.thinWrappers],
+      singleUseFiles: [...DEFAULT_CONVERGE_CONFIG.ignore.singleUseFiles],
+      crossFeature: [...DEFAULT_CONVERGE_CONFIG.ignore.crossFeature]
     }
   }
 
   for (const layer of layers) {
-    const { tiers, ...rest } = layer
+    const { tiers, ignore, ...rest } = layer
     for (const [k, v] of Object.entries(rest)) {
       if (v !== undefined) merged[k] = v
+    }
+    if (ignore !== undefined) {
+      if (!isPlainObject(ignore)) {
+        errors.push('converge.ignore 必须是对象，如 { thinWrappers: [...], singleUseFiles: [...], crossFeature: [...] }')
+      } else {
+        for (const iKey of Object.keys(ignore)) {
+          if (iKey !== 'thinWrappers' && iKey !== 'singleUseFiles' && iKey !== 'crossFeature') {
+            errors.push(`converge.ignore 不认识的字段：${iKey}（仅支持 thinWrappers、singleUseFiles、crossFeature）`)
+            continue
+          }
+          if (ignore[iKey] !== undefined) {
+            merged.ignore[iKey] = ignore[iKey]
+          }
+        }
+      }
     }
     if (tiers !== undefined) {
       if (!isPlainObject(tiers)) {
@@ -208,6 +245,41 @@ export function resolveConvergeConfig(profileOverrides = null, cliOverrides = nu
     ? merged.cochangeIgnorePatterns.map((p) => toRegExp(p, 'converge.cochangeIgnorePatterns', errors)).filter(Boolean)
     : (errors.push('converge.cochangeIgnorePatterns 必须是数组'), [])
 
+  for (const k of ['thinWrappers', 'singleUseFiles']) {
+    if (!Array.isArray(merged.ignore[k]) || !merged.ignore[k].every(isRelativeGlob)) {
+      errors.push(`converge.ignore.${k} 必须是相对仓库根目录的路径或 glob 字符串数组（不能以 / 或 ! 开头，不能含 ..）`)
+    }
+  }
+  const normalizedCrossFeatureIgnore = []
+  if (!Array.isArray(merged.ignore.crossFeature)) {
+    errors.push('converge.ignore.crossFeature 必须是数组，如 [{ from: "src/a/**", target: "src/b/**", reason: "..." }]')
+  } else {
+    merged.ignore.crossFeature.forEach((rule, idx) => {
+      const at = `converge.ignore.crossFeature[${idx}]`
+      if (!isPlainObject(rule)) {
+        errors.push(`${at} 必须是对象，如 { from, target, reason }`)
+        return
+      }
+      for (const rk of Object.keys(rule)) {
+        if (!['from', 'target', 'reason'].includes(rk)) {
+          errors.push(`${at} 不认识的字段：${rk}（仅支持 from、target、reason）`)
+        }
+      }
+      if (!isRelativeGlob(rule.from)) errors.push(`${at}.from 必须是相对仓库根目录的路径或 glob 字符串`)
+      if (!isRelativeGlob(rule.target)) errors.push(`${at}.target 必须是相对仓库根目录的路径或 glob 字符串`)
+      if (typeof rule.reason !== 'string' || rule.reason.trim() === '') {
+        errors.push(`${at}.reason 必须填写非空豁免理由（会显式写入报告附录）`)
+      }
+      if (isRelativeGlob(rule.from) && isRelativeGlob(rule.target) && typeof rule.reason === 'string' && rule.reason.trim() !== '') {
+        normalizedCrossFeatureIgnore.push(Object.freeze({
+          from: rule.from.trim(),
+          target: rule.target.trim(),
+          reason: rule.reason.trim()
+        }))
+      }
+    })
+  }
+
   if (errors.length > 0) {
     throw new Error(`converge 配置有误：\n- ${errors.join('\n- ')}`)
   }
@@ -220,6 +292,11 @@ export function resolveConvergeConfig(profileOverrides = null, cliOverrides = nu
     }),
     sharedSegments: Object.freeze([...merged.sharedSegments]),
     noiseSubjectPatterns: Object.freeze(noiseSubjectPatterns),
-    cochangeIgnorePatterns: Object.freeze(cochangeIgnorePatterns)
+    cochangeIgnorePatterns: Object.freeze(cochangeIgnorePatterns),
+    ignore: Object.freeze({
+      thinWrappers: Object.freeze([...merged.ignore.thinWrappers]),
+      singleUseFiles: Object.freeze([...merged.ignore.singleUseFiles]),
+      crossFeature: Object.freeze(normalizedCrossFeatureIgnore)
+    })
   })
 }

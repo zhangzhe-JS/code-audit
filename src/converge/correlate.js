@@ -195,11 +195,12 @@ export function correlateEvidence({
     if (pushed) hotSlots++
   }
 
-  // 3.3 结构完全一致的跨文件克隆函数（最多先占 2 席）
+  // 3.3 结构完全一致的跨文件克隆函数（最多先占 2 席；按文件集合去重，避免同一对文件的多个克隆方法霸占全部名额）
   let cloneSlots = 0
   for (const c of duplicateFunctions?.clusters ?? []) {
     if (cloneSlots >= 2 || aiReviewQueue.length >= 10) break
     if (c.kind !== 'exact-clone') continue
+    const fileSetKey = [...new Set(c.members.map((m) => m.file))].sort().join('\0')
     const pushed = pushQueue({
       kind: 'exact-clone',
       title: `跨文件结构完全一致的克隆函数（${c.members.length} 处）`,
@@ -207,7 +208,7 @@ export function correlateEvidence({
       features: c.features,
       evidence: [`AST结构一致(100%)`, `共${c.members.length}处克隆`],
       reviewQuestion: `对比这 ${c.members.length} 处函数的空值/边界条件，若语义一致则抽取 1 份公共函数复用。`
-    }, `dup:${c.id}`)
+    }, `dup-files:${fileSetKey}`)
     if (pushed) cloneSlots++
   }
 

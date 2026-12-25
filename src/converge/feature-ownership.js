@@ -130,6 +130,8 @@ export function createFeatureOwner({ files, fileContents = null, astImports = nu
       if (!file.startsWith(prefix)) continue
       const segs = file.slice(prefix.length).split('/')
       if (segs.length >= 2 && sharedSet.has(segs[0])) return true
+      // 容器目录下直接挂载的公共目录（如 src/views/components/、src/pages/shared/）同样属于共享目录
+      if (segs.length >= 3 && FEATURE_CONTAINERS.has(segs[0]) && sharedSet.has(segs[1])) return true
     }
     return false
   }

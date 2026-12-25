@@ -1,14 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { resolveConvergeConfig } from '../src/converge/config.js'
 import { createFeatureOwner } from '../src/converge/feature-ownership.js'
 import { analyzeCrossFeature } from '../src/converge/cross-feature.js'
+import { loadAuditEvidence } from '../src/converge/audit-evidence.js'
 import { scanConverge } from '../src/converge/index.js'
 import { formatConvergeMarkdown } from '../src/converge/report.js'
+import { defaultConvergeOutDir, runWorkspaceConverge } from '../src/converge/workspace.js'
+import { runConvergeCli } from '../bin/code-converge.js'
 import { resolveConfig } from '../src/core/config.js'
 
 function writeFiles(root, files) {
@@ -738,8 +741,12 @@ test('对抗加固 3: import.meta.glob 展开、<script src>、唯一目标解�
       // 同名 .ts 与 .vue 并存：import './Widget' 只能唯一命中 Widget.ts，不能连到 Widget.vue
       'src/features/a/Widget.ts': `export const w = 42\n`,
       'src/features/a/Widget.vue': `<template><div>w</div></template>\n<script>export default {}</script>\n`,
+      // TS ESM 写 .js 后缀指向磁盘上的 .ts 文件应正常解析（0 未解析）
+      'src/features/a/tsEsmCaller.ts': `import { w } from './Widget.js'\nexport const w2 = w + 1\n`,
+      // 容器目录下直接挂载的 views/components/ 应归为 shared 而非业务域
+      'src/views/components/SharedCell.vue': `<template><span>cell</span></template>\n<script>export default {}</script>\n`,
       // 两个 index.vue 业务主页直接互引：属于真循环，绝不能误判为 barrel 伪环
-      'src/views/order/index.vue': `<script>\nimport B from '../bill/index.vue'\nexport default { components: { B } }\n</script>\n`,
+      'src/views/order/index.vue': `<script>\nimport B from '../bill/index.vue'\nimport SharedCell from '../components/SharedCell.vue'\nexport default { components: { B, SharedCell } }\n</script>\n`,
       'src/views/bill/index.vue': `<script>\nimport A from '../order/index.vue'\nexport default { components: { A } }\n</script>\n`
     })
     gitIn(repo, ['add', '.'])
@@ -748,6 +755,8 @@ test('对抗加固 3: import.meta.glob 展开、<script src>、唯一目标解�
     const res = scanConverge({ root: repo, project: 'hard3-demo' })
 
     assert.equal(res.engines.implicitRefs.globImportRefs, 1)
+    assert.equal(res.crossFeature.blindSpots.unresolvedCodeImportsCount, 0)
+    assert.equal(res.crossFeature.hotTargets.length, 0)
     // glob 已命中真实文件，不再计入未知动态盲区
     assert.equal(res.crossFeature.blindSpots.dynamicImportsCount, 0)
     // item1.js 同时被 loader.js(glob) 与 consumer.js 引用，不应判为单处引用碎文件
@@ -775,8 +784,17 @@ test('对抗加固 4: 路由表/Barrel/Store工厂不误报碎文件与空壳，
       // 公共组件 Barrel 被 2 个页面引用：其 re-export 的 FormItem.vue 不应误报为单处碎文件
       'src/components/Form/index.js': `export { default as FormItem } from './FormItem.vue'\n`,
       'src/components/Form/FormItem.vue': `<template><div class="item"><slot /></div></template>\n<script>export default { props: { label: String } }</script>\n`,
-      'src/views/a/UseForm1.vue': `<script>\nimport { FormItem } from '@/components/Form'\nexport default { components: { FormItem } }\n</script>\n`,
-      'src/views/b/UseForm2.vue': `<script>\nimport { FormItem } from '@/components/Form'\nexport default { components: { FormItem } }\n</script>\n`,
+      // 两步 Barrel（先 import 再 export { ... }）与 Vuex store 注册入口都不应被误判为碎片父文件
+      'src/mixins/index.js': `import m1 from './m1'\nimport m2 from './m2'\nimport m3 from './m3'\nexport { m1, m2, m3 }\n`,
+      'src/mixins/m1.js': `export default { methods: { a() { return 1 } } }\n`,
+      'src/mixins/m2.js': `export default { methods: { b() { return 2 } } }\n`,
+      'src/mixins/m3.js': `export default { methods: { c() { return 3 } } }\n`,
+      'src/store/index.js': `import app from './modules/app'\nimport auth from './modules/auth'\nimport getters from './getters'\nexport default { modules: { app, auth }, getters }\n`,
+      'src/store/getters.js': `export default { token: (s) => s.auth.token }\n`,
+      'src/store/modules/app.js': `export default { state: { open: true } }\n`,
+      'src/store/modules/auth.js': `export default { state: { token: '' } }\n`,
+      'src/views/a/UseForm1.vue': `<script>\nimport { FormItem } from '@/components/Form'\nimport { m1 } from '@/mixins'\nexport default { components: { FormItem }, mixins: [m1] }\n</script>\n`,
+      'src/views/b/UseForm2.vue': `<script>\nimport { FormItem } from '@/components/Form'\nimport { m2 } from '@/mixins'\nexport default { components: { FormItem }, mixins: [m2] }\n</script>\n`,
       // 工厂/配置对象不是空壳，纯入参透传才是空壳
       'src/features/a/realService.js': `export function queryList(params) { return params }\nexport function createStore(id, opts) { return { id, opts } }\n`,
       'src/features/a/storeDef.js': `import { createStore } from './realService'\nexport const useOrderStore = () => createStore('order', { cache: true })\n`,
@@ -844,5 +862,221 @@ test('对抗加固 4: 路由表/Barrel/Store工厂不误报碎文件与空壳，
     )
   } finally {
     rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('loadAuditEvidence 兼容 code-audit run 写入的 <project>.json API 缓存命名，并跳过非 API 结构文件', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'converge-audit-api-'))
+  try {
+    // 1. <project>.json 为 code-audit run 产出的 API 缓存
+    writeFileSync(join(dir, 'app-a.json'), JSON.stringify({
+      kind: 'api',
+      project: { rev: '1111111111111111111111111111111111111111' },
+      endpoints: [
+        {
+          method: 'GET',
+          path: '/api/orders',
+          status: 'live',
+          menus: ['orders'],
+          definitions: [{ file: 'src/api/order.js', callers: [{ from: 'src/views/order/index.vue' }] }],
+          nginx: { hits: 42 }
+        }
+      ]
+    }))
+    const ev = loadAuditEvidence({
+      auditDir: dir,
+      project: 'app-a',
+      expectedCommit: '1111111111111111111111111111111111111111'
+    })
+    assert.equal(ev.enabled, true)
+    assert.deepEqual(ev.loadedSources, ['app-a.json'])
+    assert.ok(ev.fileToEndpoints.get('src/views/order/index.vue')?.has('GET /api/orders'))
+    assert.equal(ev.featureApiStats.get('orders')?.totalHits, 42)
+
+    // 2. 非 API 结构的 <project>.json 不应挡住兜底的 api.json
+    writeFileSync(join(dir, 'app-b.json'), JSON.stringify({ random: true }))
+    writeFileSync(join(dir, 'api.json'), JSON.stringify({
+      kind: 'api',
+      endpoints: [{ method: 'POST', path: '/api/pay', callers: [{ from: 'src/views/pay/index.vue' }] }]
+    }))
+    const ev2 = loadAuditEvidence({ auditDir: dir, project: 'app-b' })
+    assert.deepEqual(ev2.loadedSources, ['api.json'])
+    assert.ok(ev2.fileToEndpoints.get('src/views/pay/index.vue')?.has('POST /api/pay'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('profile.converge.ignore：配置校验、过滤生效且在附录 B 显式列出豁免项', () => {
+  // 校验非法配置：crossFeature 缺少 reason 必须报错
+  assert.throws(
+    () => resolveConvergeConfig({ ignore: { crossFeature: [{ from: 'src/a/**', target: 'src/b/**' }] } }),
+    /reason/
+  )
+  assert.throws(
+    () => resolveConvergeConfig({ ignore: { thinWrappers: ['/abs/path.vue'] } }),
+    /thinWrappers/
+  )
+
+  const repo = mkdtempSync(join(tmpdir(), 'converge-ignore-'))
+  try {
+    gitIn(repo, ['init'])
+    writeFiles(repo, {
+      'src/views/error-state/ErrorCard.vue': '<template><div class="err"><slot /></div></template>\n<script>export default { name: "ErrorCard" }</script>\n',
+      'src/views/error-state/404.vue': '<template><ErrorCard>404</ErrorCard></template>\n<script>import ErrorCard from "./ErrorCard.vue"; export default { components: { ErrorCard } }</script>\n',
+      'src/features/order/OrderPage.vue': `<template><A /><B /><C /></template>
+<script>
+import A from './tinyA.js'
+import B from './tinyB.js'
+import C from './tinyC.js'
+import { secretHelper } from '@/features/billing/secret.js'
+export default { methods: { run() { return [A(), B(), C(), secretHelper()] } } }
+</script>\n`,
+      'src/features/order/tinyA.js': 'export default function tinyA() { return 1 }\n',
+      'src/features/order/tinyB.js': 'export default function tinyB() { return 2 }\n',
+      'src/features/order/tinyC.js': 'export default function tinyC() { return 3 }\n',
+      'src/features/billing/secret.js': 'export function secretHelper() { return 42 }\n',
+      'src/features/billing/index.js': 'import { secretHelper } from "./secret.js"\nexport const billingVal = secretHelper()\n'
+    })
+    gitIn(repo, ['add', '.'])
+    gitIn(repo, ['commit', '-m', 'feat: init ignore fixture'])
+
+    const config = resolveConfig({
+      aliases: { '@': 'src' },
+      converge: {
+        ignore: {
+          thinWrappers: ['src/views/error-state/*.vue'],
+          singleUseFiles: ['src/features/order/tinyA.js'],
+          crossFeature: [
+            {
+              from: 'src/features/order/**',
+              target: 'src/features/billing/secret.js',
+              reason: '订单与计费共享临时过渡约定，Q2 统一抽离'
+            }
+          ]
+        }
+      }
+    })
+
+    const res = scanConverge({ root: repo, project: 'ignore-demo', config })
+
+    // 1. 404.vue 空壳被豁免
+    assert.ok(!res.overFragmentation.thinWrappers.some((w) => w.file === 'src/views/error-state/404.vue'))
+    assert.ok(res.ignored.thinWrappers.some((w) => w.file === 'src/views/error-state/404.vue'))
+
+    // 2. tinyA.js 被豁免，且 OrderPage 仅剩 2 个碎子文件不再触发 fragmentedParents（门槛 3）
+    assert.ok(!res.overFragmentation.singleUseFiles.some((f) => f.file === 'src/features/order/tinyA.js'))
+    assert.equal(res.overFragmentation.fragmentedParents.length, 0)
+    assert.ok(res.ignored.singleUseFiles.some((f) => f.file === 'src/features/order/tinyA.js'))
+
+    // 3. 跨模块引用被豁免，不再进入 edges
+    assert.equal(res.crossFeature.edges.length, 0)
+    assert.equal(res.ignored.crossFeature.length, 1)
+    assert.equal(res.ignored.total, 3)
+    assert.equal(res.summary.ignoredCount, 3)
+
+    // 4. 报告附录 B 显式列出已人工豁免数量与理由
+    const md = formatConvergeMarkdown(res)
+    assert.match(md, /已人工豁免 \*\*3\*\* 项/)
+    assert.match(md, /src\/views\/error-state\/404\.vue/)
+    assert.match(md, /订单与计费共享临时过渡约定/)
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('工作区模式：批量扫描多项目、自动复用 ws.cacheDir、生成 SUMMARY.md 与防歧义校验', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'converge-ws-'))
+  try {
+    const repoA = join(base, 'app-a')
+    const repoB = join(base, 'app-b')
+    const cacheDir = join(base, 'audit-cache')
+    const outDir = join(base, 'out')
+
+    for (const [repo, modName] of [[repoA, 'alpha'], [repoB, 'beta']]) {
+      mkdirSync(repo, { recursive: true })
+      gitIn(repo, ['init'])
+      writeFiles(repo, {
+        [`src/features/${modName}/index.js`]: `export const name = '${modName}'\n`
+      })
+      gitIn(repo, ['add', '.'])
+      gitIn(repo, ['commit', '-m', `feat: init ${modName}`])
+    }
+
+    const revA = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoA, encoding: 'utf8' }).trim()
+    mkdirSync(cacheDir, { recursive: true })
+    writeFileSync(join(cacheDir, 'app-a.json'), JSON.stringify({
+      kind: 'api',
+      project: { rev: revA },
+      endpoints: [{ method: 'GET', path: '/api/a', callers: [{ from: 'src/features/alpha/index.js' }] }]
+    }))
+
+    const profilePath = join(base, 'common.profile.js')
+    writeFileSync(profilePath, `export default { aliases: { '@': 'src' } }\n`)
+    const wsPath = join(base, 'workspace.js')
+    writeFileSync(wsPath, `export default {
+  projects: [
+    { name: 'app-a', root: ${JSON.stringify(repoA)}, profile: ${JSON.stringify(profilePath)} },
+    { name: 'app-b', root: ${JSON.stringify(repoB)}, profile: ${JSON.stringify(profilePath)} }
+  ],
+  cacheDir: ${JSON.stringify(cacheDir)}
+}\n`)
+
+    // 1. 批量扫描全部项目
+    const logs = []
+    const wsRes = await runWorkspaceConverge({
+      configPath: wsPath,
+      outDir,
+      log: (m) => logs.push(m)
+    })
+    assert.equal(wsRes.entries.length, 2)
+    assert.ok(existsSync(join(outDir, 'SUMMARY.md')))
+    assert.ok(existsSync(join(outDir, 'app-a', 'converge.json')))
+    assert.ok(existsSync(join(outDir, 'app-a', 'converge-report.md')))
+    assert.ok(existsSync(join(outDir, 'app-b', 'converge.json')))
+
+    // app-a 自动命中了 ws.cacheDir 里的 app-a.json API 证据
+    const jsonA = JSON.parse(readFileSync(join(outDir, 'app-a', 'converge.json'), 'utf8'))
+    assert.deepEqual(jsonA.engines.auditSources, ['app-a.json'])
+
+    const summaryMd = readFileSync(join(outDir, 'SUMMARY.md'), 'utf8')
+    assert.match(summaryMd, /\[app-a\]\(\.\/app-a\/converge-report\.md\)/)
+    assert.match(summaryMd, /\[app-b\]\(\.\/app-b\/converge-report\.md\)/)
+    assert.match(summaryMd, /\*\*合计\*\*/)
+
+    // 2. --project 筛选单项目
+    const outDirSingle = join(base, 'out-single')
+    const singleRes = await runWorkspaceConverge({
+      configPath: wsPath,
+      projectFilter: 'app-b',
+      outDir: outDirSingle,
+      log: () => {}
+    })
+    assert.deepEqual(singleRes.entries.map((e) => e.name), ['app-b'])
+
+    // 3. 防歧义校验：--repo 与 --config 互斥；工作区模式不能传 --profile；单仓不能传 --no-sync
+    await assert.rejects(
+      () => runConvergeCli(['--repo', repoA, '--config', wsPath]),
+      /不能同时指定 --repo 和 --config/
+    )
+    await assert.rejects(
+      () => runConvergeCli(['--config', wsPath, '--profile', profilePath]),
+      /工作区模式下不能指定 --profile/
+    )
+    await assert.rejects(
+      () => runConvergeCli(['--repo', repoA, '--no-sync']),
+      /--no-sync 仅适用于工作区模式/
+    )
+
+    // 4. defaultConvergeOutDir 同天重跑不覆盖旧目录
+    const reportsBase = join(base, 'reports-converge')
+    const fixedDate = new Date(2026, 11, 25, 17, 30, 45)
+    const dir1 = defaultConvergeOutDir(reportsBase, fixedDate)
+    assert.ok(dir1.endsWith('report-2026-12-25'))
+    mkdirSync(dir1, { recursive: true })
+    const dir2 = defaultConvergeOutDir(reportsBase, fixedDate)
+    assert.ok(dir2.endsWith('report-2026-12-25-173045'))
+  } finally {
+    rmSync(base, { recursive: true, force: true })
   }
 })

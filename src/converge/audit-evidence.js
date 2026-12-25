@@ -19,11 +19,11 @@ function readJsonIfExists(filePath) {
   }
 }
 
-function findFirstJson(dir, candidates) {
+function findFirstJson(dir, candidates, predicate = null) {
   for (const name of candidates) {
     const full = join(dir, name)
     const data = readJsonIfExists(full)
-    if (data) return { path: full, name, data }
+    if (data && (!predicate || predicate(data))) return { path: full, name, data }
   }
   return null
 }
@@ -73,8 +73,8 @@ export function loadAuditEvidence({ auditDir, project, expectedCommit = null }) 
     'verified.json',
     'files.json',
     'candidates.json'
-  ])
-  if (filesArtifact?.data && Array.isArray(filesArtifact.data.items) && !isStale(filesArtifact)) {
+  ], (data) => Array.isArray(data?.items))
+  if (filesArtifact?.data && !isStale(filesArtifact)) {
     loadedSources.push(filesArtifact.name)
     for (const item of filesArtifact.data.items) {
       if (item.kind !== 'file' || !item.target) continue
@@ -88,11 +88,13 @@ export function loadAuditEvidence({ auditDir, project, expectedCommit = null }) 
   }
 
   // 2. 读取 api.json（接口定义与调用方、菜单映射、可选线上热度）
+  // 兼容 code-audit run 写入 ws.cacheDir 的默认命名 <project>.json
   const apiArtifact = findFirstJson(auditDir, [
     `${project}.api.json`,
+    `${project}.json`,
     'api.json'
-  ])
-  if (apiArtifact?.data && Array.isArray(apiArtifact.data.endpoints) && !isStale(apiArtifact)) {
+  ], (data) => Array.isArray(data?.endpoints))
+  if (apiArtifact?.data && !isStale(apiArtifact)) {
     loadedSources.push(apiArtifact.name)
     const addEp = (file, key) => {
       if (!file || !key) return

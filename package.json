@@ -23,6 +23,7 @@
     "audit:api": "node bin/code-audit.js run --only api",
     "audit:files": "node bin/code-audit.js run --only files",
     "audit:exports": "node bin/code-audit.js run --only exports",
+    "converge": "node bin/code-converge.js",
     "verify": "node bin/code-audit.js verify",
     "quarantine": "node bin/code-audit.js quarantine",
     "restore": "node bin/code-audit.js restore"

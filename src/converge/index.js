@@ -140,7 +140,7 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
       expectedCommit: snap.commit
     })
 
-    // 3. 跨业务域私有引用（热点统计自动排除已确认死代码）
+    // 3. 跨业务域私有引用（热点统计自动排除已确认死代码，支持 profile.converge.ignore.crossFeature 豁免）
     const crossFeature = analyzeCrossFeature({
       files: fileContents,
       aliases: effectiveAliases,
@@ -148,7 +148,8 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
       hotTargetMinFeatures: convergeConfig.hotTargetMinFeatures,
       auditSampleSize: convergeConfig.auditSampleSize,
       astImports,
-      deadFiles: auditEvidence.deadFiles
+      deadFiles: auditEvidence.deadFiles,
+      ignoreRules: convergeConfig.ignore.crossFeature
     })
 
     // 3.5 循环依赖检测（Tarjan SCC + 最短代表环，仅走同步静态加载边，真 re-export barrel 判定）
@@ -200,6 +201,16 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
       auditEvidence
     })
 
+    const ignoredItems = {
+      thinWrappers: overFragmentation.ignored?.thinWrappers ?? [],
+      singleUseFiles: overFragmentation.ignored?.singleUseFiles ?? [],
+      crossFeature: crossFeature.ignoredEdges ?? []
+    }
+    const ignoredCount =
+      ignoredItems.thinWrappers.length +
+      ignoredItems.singleUseFiles.length +
+      ignoredItems.crossFeature.length
+
     return {
       version: 6,
       tool: 'code-converge',
@@ -227,6 +238,7 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
         thinWrappers: overFragmentation.summary.thinWrapperCount,
         duplicateFunctionClusters: duplicateFunctions.summary.clusterCount,
         exactCloneGroups: duplicateFunctions.summary.exactCloneGroups,
+        ignoredCount,
         cochangeAnalyzedCommits: cochangeResult.cleaning.analyzedCommits,
         avgFilesPerCommit: cochangeResult.overallSpread.avgFiles,
         cochangeTierCounts: cochangeResult.summary.tierCounts,
@@ -250,7 +262,11 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
       overFragmentation,
       duplicateFunctions,
       cochange: cochangeResult,
-      evidence
+      evidence,
+      ignored: {
+        total: ignoredCount,
+        ...ignoredItems
+      }
     }
   } finally {
     snap.cleanup()

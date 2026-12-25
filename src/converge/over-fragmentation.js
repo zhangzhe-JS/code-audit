@@ -16,7 +16,7 @@ import { stripComments } from '../collect/strip-comments.js'
 import { globToRegExp } from '../collect/glob-imports.js'
 
 const DATA_ONLY_PATH_RE = /(?:^|\/)(?:constants?|enums?|types?|typings|i18n|locales?|mocks?|styles?|assets|icons?|config)\b|\.(?:constants?|enum|types?|d)\.[jt]s$/i
-const ROUTER_OR_REGISTRY_PARENT_RE = /(?:^|\/)(?:router|routers|routes|plugins?|directives?|bootstrap)\//i
+const ROUTER_OR_REGISTRY_PARENT_RE = /(?:^|\/)(?:router|routers|routes|plugins?|directives?|bootstrap|stores?)\//i
 const GLOBAL_COMP_INDEX_RE = /(?:^|\/)components\/index\.[mc]?[jt]sx?$/i
 const SPECIAL_FRAGMENT_RE = /(?:^|\/).*(?:mixin|adapter|helper|codec|mapper|payload|formatter|hook|composable)/i
 const HOOK_FILE_RE = /(?:^|\/)use[A-Z][^/]*\.[jt]sx?$/
@@ -38,6 +38,33 @@ function countEffectiveCodeLines(filePath, content) {
     return countNonEmptyTextLines(tpl) + countNonEmptyTextLines(script)
   }
   return countNonEmptyTextLines(stripComments(content))
+}
+
+/** 判断 JS/TS 文件是否为纯聚合 Barrel（仅含 import + export { ... } / export * from / export default { ... }，无业务逻辑） */
+function isPureBarrelProgram(program) {
+  const body = program?.body ?? []
+  if (body.length === 0) return false
+  let hasExport = false
+  for (const stmt of body) {
+    if (stmt.type === 'ImportDeclaration') continue
+    if (stmt.type === 'ExportAllDeclaration') {
+      hasExport = true
+      continue
+    }
+    if (stmt.type === 'ExportNamedDeclaration' && !stmt.declaration) {
+      hasExport = true
+      continue
+    }
+    if (stmt.type === 'ExportDefaultDeclaration') {
+      const d = stmt.declaration
+      if (d?.type === 'Identifier' || (d?.type === 'ObjectExpression' && (d.properties ?? []).every((p) => p.type === 'Property' && p.value?.type === 'Identifier'))) {
+        hasExport = true
+        continue
+      }
+    }
+    return false
+  }
+  return hasExport
 }
 
 /** 用 AST 精确判定函数体是否仅把入参原样透传给已导入的函数（不构造对象/数组配置，避免误伤 defineStore / schema 工厂） */
@@ -173,8 +200,13 @@ export function analyzeOverFragmentation({
     microFileMaxLines = 60,
     singleUseSpecialMaxLines = 200,
     fragmentedParentMinChildren = 3,
-    thinWrapperMaxLines = 25
+    thinWrapperMaxLines = 25,
+    ignore = null
   } = convergeConfig
+
+  const thinWrapperIgnoreMatchers = (ignore?.thinWrappers ?? []).map((pattern) => ({ pattern, re: globToRegExp(pattern) }))
+  const singleUseIgnoreMatchers = (ignore?.singleUseFiles ?? []).map((pattern) => ({ pattern, re: globToRegExp(pattern) }))
+  const matchIgnore = (matchers, filePath) => matchers.find((m) => m.re.test(filePath))?.pattern ?? null
 
   // 路由菜单与项目入口显式登记的文件不判成碎文件或空壳层
   const menuEntryRes = [
@@ -194,6 +226,8 @@ export function analyzeOverFragmentation({
 
   const singleUseFiles = []
   const thinWrappers = []
+  const ignoredThinWrappers = []
+  const ignoredSingleUseFiles = []
   const childrenByParent = new Map()
 
   for (const { path, content } of files) {
@@ -218,7 +252,7 @@ export function analyzeOverFragmentation({
       program: parsedPrograms?.get(path)?.program ?? null
     })
     if (wrapper) {
-      thinWrappers.push({
+      const wrapperItem = {
         file: path,
         role,
         feature: owner.feature ?? owner.scope,
@@ -227,7 +261,13 @@ export function analyzeOverFragmentation({
         importers: uniqueImporters,
         targets: [...(outgoing.get(path) ?? [])],
         reason: wrapper.reason
-      })
+      }
+      const matchedPattern = matchIgnore(thinWrapperIgnoreMatchers, path)
+      if (matchedPattern) {
+        ignoredThinWrappers.push({ ...wrapperItem, matchedPattern })
+      } else {
+        thinWrappers.push(wrapperItem)
+      }
     }
 
     // 2. 单处引用碎文件检测（排除纯数据常量文件与入口 index 文件）
@@ -251,8 +291,10 @@ export function analyzeOverFragmentation({
     ) {
       continue
     }
-    // 排除由对外 Barrel（如 Form/index.js 被多处使用）通过 re-export 暴露的子组件/子模块
-    if (liveRefs.length > 0 && liveRefs.every((r) => r.kind === 'reexport')) {
+    // 排除由对外 Barrel（含一步 `export ... from` 或两步 `import X; export { X }` 聚合桶）暴露的子组件/子模块
+    const isOneStepReexport = liveRefs.length > 0 && liveRefs.every((r) => r.kind === 'reexport')
+    const isTwoStepBarrel = INDEX_BASENAME_RE.test(posix.basename(parent)) && isPureBarrelProgram(parsedPrograms?.get(parent)?.program)
+    if (isOneStepReexport || isTwoStepBarrel) {
       const barrelImporters = liveImportersOf(parent)
       if (barrelImporters.length !== 1) continue
     }
@@ -269,6 +311,12 @@ export function analyzeOverFragmentation({
         ? `仅 ${effectiveLines} 行的微型${role}，全仓只被 1 个文件引用`
         : `一次性 ${role}（${effectiveLines} 行），全仓只被 1 个文件引用，未形成复用`
     }
+    const matchedSingleUsePattern = matchIgnore(singleUseIgnoreMatchers, path)
+    if (matchedSingleUsePattern) {
+      ignoredSingleUseFiles.push({ ...item, matchedPattern: matchedSingleUsePattern })
+      continue
+    }
+
     singleUseFiles.push(item)
 
     const list = childrenByParent.get(parent) ?? []
@@ -321,10 +369,16 @@ export function analyzeOverFragmentation({
       singleUseAbstractionCount: singleUseFiles.filter((f) => f.category === 'single-use-abstraction').length,
       fragmentedParentCount: fragmentedParents.length,
       thinWrapperCount: thinWrappers.length,
+      ignoredThinWrapperCount: ignoredThinWrappers.length,
+      ignoredSingleUseCount: ignoredSingleUseFiles.length,
       byRole
     },
     fragmentedParents,
     thinWrappers,
-    singleUseFiles
+    singleUseFiles,
+    ignored: {
+      thinWrappers: ignoredThinWrappers.sort((a, b) => a.file.localeCompare(b.file)),
+      singleUseFiles: ignoredSingleUseFiles.sort((a, b) => a.file.localeCompare(b.file))
+    }
   }
 }

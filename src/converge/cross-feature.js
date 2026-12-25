@@ -5,6 +5,7 @@
  * - 当业务域 A 的文件直接 import 业务域 B 的私有文件（非 shared / global）时，全量记为跨业务域引用
  * - 汇总被 >= hotTargetMinFeatures 个外部业务域引用的热点私有文件，作为“下沉至公共目录”置顶候选
  */
+import { globToRegExp } from '../collect/glob-imports.js'
 import { extractAstImports } from './ast-imports.js'
 
 /**
@@ -23,12 +24,19 @@ export function analyzeCrossFeature({
   hotTargetMinFeatures = 2,
   auditSampleSize = 5,
   astImports = null,
-  deadFiles = null
+  deadFiles = null,
+  ignoreRules = []
 }) {
   const ast = astImports ?? extractAstImports({ files, aliases, auditSampleSize })
   const importRefs = ast.refsByTarget
+  const compiledIgnores = (ignoreRules ?? []).map((rule) => ({
+    ...rule,
+    fromRe: globToRegExp(rule.from),
+    targetRe: globToRegExp(rule.target)
+  }))
 
   const edges = []
+  const ignoredEdges = []
   for (const [target, refs] of importRefs) {
     const targetOwner = ownerOf(target)
     if (targetOwner.scope !== 'feature' || !targetOwner.feature) continue
@@ -36,23 +44,35 @@ export function analyzeCrossFeature({
       const fromOwner = ownerOf(from)
       if (fromOwner.scope !== 'feature' || !fromOwner.feature) continue
       if (fromOwner.feature === targetOwner.feature) continue
-      edges.push({
+      const edge = {
         from,
         line,
         kind: kind ?? 'import',
         fromFeature: fromOwner.feature,
         target,
         targetFeature: targetOwner.feature
-      })
+      }
+      const matchedRule = compiledIgnores.find((r) => r.fromRe.test(from) && r.targetRe.test(target))
+      if (matchedRule) {
+        ignoredEdges.push({
+          ...edge,
+          rule: { from: matchedRule.from, target: matchedRule.target },
+          reason: matchedRule.reason
+        })
+      } else {
+        edges.push(edge)
+      }
     }
   }
 
-  edges.sort((a, b) =>
+  const sortEdges = (list) => list.sort((a, b) =>
     a.fromFeature.localeCompare(b.fromFeature) ||
     a.targetFeature.localeCompare(b.targetFeature) ||
     a.from.localeCompare(b.from) ||
     a.line - b.line
   )
+  sortEdges(edges)
+  sortEdges(ignoredEdges)
 
   // edges 全量保留供 correlate.js 打 C 级死代码标签（宽进），但模块对与热点目标聚合只统计活代码边（严出），防止死代码把普通文件捧成热点
   const isDeadEdge = (e) => Boolean(deadFiles && (deadFiles.get(e.from)?.confirmedDead || deadFiles.get(e.target)?.confirmedDead))
@@ -115,6 +135,7 @@ export function analyzeCrossFeature({
     options: { hotTargetMinFeatures },
     summary: {
       edgeCount: edges.length,
+      ignoredEdgeCount: ignoredEdges.length,
       uniqueFromFiles: new Set(edges.map((e) => e.from)).size,
       uniqueTargets: targetMap.size,
       featurePairs: byPair.length,
@@ -124,6 +145,7 @@ export function analyzeCrossFeature({
     hotTargets,
     topTargets: targetsRanked.slice(0, 30),
     byPair,
-    edges
+    edges,
+    ignoredEdges
   }
 }

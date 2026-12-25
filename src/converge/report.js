@@ -169,16 +169,43 @@ export function formatConvergeMarkdown(result, { showAll = false } = {}) {
       lines.push('')
       lines.push('| 编号 | 类型 | 相似度 | 涉及函数（文件:行号 · 行数） | 建议 |')
       lines.push('|---|---|---:|---|---|')
-      for (const c of duplicateFunctions.clusters.slice(0, 20)) {
-        const typeLabel = c.kind === 'exact-clone' ? '**换皮/精确克隆**' : '疑似双胞胎'
-        const memberText = c.members
-          .slice(0, 4)
-          .map((m) => `\`${m.name}\`（\`${m.file}:${m.line}\`，${m.lineCount}行）`)
-          .join('<br>') + (c.members.length > 4 ? `<br>…共 ${c.members.length} 处` : '')
-        const suggestion = c.kind === 'exact-clone'
-          ? '结构完全一致，优先抽成 1 份公共函数并复用'
+      // 将同一组文件间连续/同类型的多个克隆方法折叠为一行展示，避免一对双胞胎文件刷屏占满表格
+      const grouped = []
+      const groupByKey = new Map()
+      for (const c of duplicateFunctions.clusters) {
+        const files = [...new Set(c.members.map((m) => m.file))].sort()
+        const key = `${c.kind}\0${files.join('\0')}`
+        const existing = groupByKey.get(key)
+        if (existing) {
+          existing.clusters.push(c)
+        } else {
+          const entry = { kind: c.kind, files, clusters: [c] }
+          groupByKey.set(key, entry)
+          grouped.push(entry)
+        }
+      }
+      for (const g of grouped.slice(0, 20)) {
+        const first = g.clusters[0]
+        const last = g.clusters[g.clusters.length - 1]
+        const idLabel = g.clusters.length === 1 ? first.id : `${first.id}–${last.id}`
+        const typeLabel = g.kind === 'exact-clone' ? '**换皮/精确克隆**' : '疑似双胞胎'
+        const maxSim = Math.max(...g.clusters.map((c) => c.maxStructSim))
+        let memberText
+        if (g.clusters.length === 1) {
+          memberText = first.members
+            .slice(0, 4)
+            .map((m) => `\`${m.name}\`（\`${m.file}:${m.line}\`，${m.lineCount}行）`)
+            .join('<br>') + (first.members.length > 4 ? `<br>…共 ${first.members.length} 处` : '')
+        } else {
+          const fnNames = [...new Set(g.clusters.map((c) => c.members[0]?.name).filter(Boolean))]
+          const fnSummary = fnNames.slice(0, 4).map((n) => `\`${n}\``).join('、') + (fnNames.length > 4 ? ` 等 ${g.clusters.length} 个方法` : `（共 ${g.clusters.length} 个方法）`)
+          const fileList = g.files.slice(0, 4).map((f) => `\`${f}\``).join('<br>') + (g.files.length > 4 ? `<br>…共 ${g.files.length} 个文件` : '')
+          memberText = `${fnSummary}<br>${fileList}`
+        }
+        const suggestion = g.kind === 'exact-clone'
+          ? (g.clusters.length > 1 ? `这 ${g.files.length} 个文件共有 ${g.clusters.length} 组结构完全一致的方法，优先整体抽成公共模块/Mixin 复用` : '结构完全一致，优先抽成 1 份公共函数并复用')
           : '算法骨架高度重合，交给 AI 对比边界条件后评估合并'
-        lines.push(`| ${c.id} | ${typeLabel} | ${Math.round(c.maxStructSim * 100)}% | ${memberText} | ${suggestion} |`)
+        lines.push(`| ${idLabel} | ${typeLabel} | ${Math.round(maxSim * 100)}% | ${memberText} | ${suggestion} |`)
       }
       lines.push('')
     }
@@ -357,6 +384,29 @@ export function formatConvergeMarkdown(result, { showAll = false } = {}) {
   lines.push(`- **解析报错**：${crossFeature.blindSpots.parseErrorsCount} 个 ｜ **未解析本地路径**：${crossFeature.blindSpots.unresolvedCodeImportsCount} 处 ｜ **动态拼接 import**：${crossFeature.blindSpots.dynamicImportsCount} 处`)
   for (const s of crossFeature.blindSpots.unresolvedSamples) {
     lines.push(`  - 未解析：\`${s.from}:${s.line}\` → \`${s.spec}\``)
+  }
+  const ignored = result.ignored ?? {
+    total: 0,
+    thinWrappers: [],
+    singleUseFiles: [],
+    crossFeature: []
+  }
+  lines.push(`- **人工豁免（\`profile.converge.ignore\`）**：已人工豁免 **${ignored.total}** 项（空壳转发 ${ignored.thinWrappers.length} / 一次性碎文件 ${ignored.singleUseFiles.length} / 跨模块引用 ${ignored.crossFeature.length}）`)
+  if (ignored.total > 0) {
+    lines.push('')
+    lines.push('**已人工豁免明细（防静默掩盖，供定期复核）**：')
+    lines.push('')
+    lines.push('| 维度 | 命中对象 | 匹配规则 / 豁免理由 |')
+    lines.push('|---|---|---|')
+    for (const item of ignored.thinWrappers) {
+      lines.push(`| 空壳转发 | \`${esc(item.file)}\` | 匹配 \`${esc(item.matchedPattern)}\` |`)
+    }
+    for (const item of ignored.singleUseFiles) {
+      lines.push(`| 一次性碎文件 | \`${esc(item.file)}\` | 匹配 \`${esc(item.matchedPattern)}\` |`)
+    }
+    for (const item of ignored.crossFeature) {
+      lines.push(`| 跨模块引用 | \`${esc(item.from)}:${item.line}\` → \`${esc(item.target)}\` | ${esc(item.reason)} |`)
+    }
   }
   if (cochange.audit.megaCommitBoundarySamples.length > 0) {
     lines.push('')

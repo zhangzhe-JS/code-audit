@@ -21,6 +21,12 @@ import { loadParser } from '../api/extract.js'
 const NON_CODE_ASSET_EXT = /\.(?:css|scss|sass|less|styl|stylus|svg|png|jpe?g|gif|webp|ico|bmp|avif|woff2?|ttf|eot|otf|json|md|txt|html|xml|mp3|mp4|wav|pdf|xlsx?|csv)$/i
 const SYNC_IMPORT_KINDS = new Set(['import', 'reexport', 'require', 'regex', 'auto-import'])
 const DEFAULT_EXT_ORDER = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts', '.vue', '.svelte']
+const TS_ESM_EXT_MAP = Object.freeze({
+  '.js': ['.ts', '.tsx'],
+  '.jsx': ['.tsx'],
+  '.mjs': ['.mts'],
+  '.cjs': ['.cts']
+})
 const TS_TYPE_ONLY_NODES = new Set([
   'TSTypeAnnotation', 'TSTypeReference', 'TSInterfaceDeclaration', 'TSTypeAliasDeclaration',
   'TSTypeLiteral', 'TSQualifiedName', 'TSTypeParameterDeclaration', 'TSTypeParameterInstantiation',
@@ -35,18 +41,27 @@ function isLocalOrAliasSpec(spec, aliases) {
   return Object.keys(aliases).some((a) => spec === a || spec.startsWith(`${a}/`))
 }
 
-/** 按打包器真实解析优先级唯一命中目标文件（精确路径 > 同名补扩展名 > 目录 index），避免同名不同后缀同时连边 */
+/** 按打包器真实解析优先级唯一命中目标文件（精确路径 > TS ESM .js→.ts 映射 > 同名补扩展名 > 目录 index），避免同名不同后缀同时连边 */
 function resolveUniqueTarget(resolved, sourceSet, extensions) {
   if (resolved === null) return null
   if (sourceSet.has(resolved)) return resolved
+  // TypeScript ESM / Vite 规范：源码中写 import './foo.js' 可指向磁盘上的 foo.ts / foo.tsx
+  const ext = posix.extname(resolved).toLowerCase()
+  const mappedExts = TS_ESM_EXT_MAP[ext]
+  if (mappedExts) {
+    const stem = resolved.slice(0, -ext.length)
+    for (const alt of mappedExts) {
+      if (sourceSet.has(stem + alt)) return stem + alt
+    }
+  }
   const exts = extensions.length > 0
     ? [...new Set([...DEFAULT_EXT_ORDER.filter((e) => extensions.includes(e)), ...extensions])]
     : DEFAULT_EXT_ORDER
-  for (const ext of exts) {
-    if (sourceSet.has(resolved + ext)) return resolved + ext
+  for (const e of exts) {
+    if (sourceSet.has(resolved + e)) return resolved + e
   }
-  for (const ext of exts) {
-    const idx = `${resolved}/index${ext}`
+  for (const e of exts) {
+    const idx = `${resolved}/index${e}`
     if (sourceSet.has(idx)) return idx
   }
   return null
