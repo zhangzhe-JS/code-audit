@@ -35,6 +35,7 @@
   "author": "",
   "license": "ISC",
   "optionalDependencies": {
-    "knip": "6.44.2"
+    "knip": "6.44.2",
+    "oxc-parser": "^0.156.0"
   }
 }

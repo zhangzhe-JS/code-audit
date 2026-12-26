@@ -109,33 +109,116 @@ function emptyCochangeResult(convergeConfig) {
   }
 }
 
-/** 未显式配置 aliases 时，尝试从 tsconfig / jsconfig 的 compilerOptions.paths 兜底提取单目标路径别名 */
+/**
+ * 未显式配置 aliases 时，从 tsconfig / jsconfig（支持相对路径 extends 链与 references 子配置）
+ * 以及 package.json#imports 兜底提取单目标路径别名
+ */
 function inferAliasesFromTsconfig(snap, readSnapFile) {
-  const found = snap.list(TSCONFIG_CANDIDATES)
-  if (found.length === 0) return {}
-  snap.extract(found)
-  const inferred = {}
-  for (const file of found) {
+  const allConfigLikes = new Set(snap.list([':(glob)**/*config*.json', 'package.json']))
+  if (allConfigLikes.size === 0) return {}
+
+  const extracted = new Set()
+  const readJsonClean = (relFile) => {
+    if (!allConfigLikes.has(relFile)) return null
+    if (!extracted.has(relFile)) {
+      snap.extract([relFile])
+      extracted.add(relFile)
+    }
     try {
-      const raw = readSnapFile(file)
+      const raw = readSnapFile(relFile)
       const cleaned = stripComments(raw).replace(/,\s*([}\]])/g, '$1')
-      const json = JSON.parse(cleaned)
-      const baseUrl = typeof json?.compilerOptions?.baseUrl === 'string' ? json.compilerOptions.baseUrl : '.'
-      const paths = json?.compilerOptions?.paths
-      if (!paths || typeof paths !== 'object') continue
-      for (const [pat, targets] of Object.entries(paths)) {
-        if (!pat.endsWith('/*') || !Array.isArray(targets) || typeof targets[0] !== 'string' || !targets[0].endsWith('/*')) continue
-        const key = pat.slice(0, -2)
-        if (!key || key.includes('*') || key in inferred) continue
-        const targetDir = posix.normalize(posix.join(baseUrl, targets[0].slice(0, -2))).replace(/\/+$/, '').replace(/^\.\//, '')
-        if (targetDir && targetDir !== '.' && !targetDir.startsWith('..') && !targetDir.startsWith('/')) {
-          inferred[key] = targetDir
-        }
-      }
+      return JSON.parse(cleaned)
     } catch {
-      // tsconfig 含复杂语法或继承时静默跳过，交由未解析别名告警兜底
+      return null
     }
   }
+
+  const resolveRelTsconfig = (fromFile, refPath) => {
+    if (typeof refPath !== 'string' || (!refPath.startsWith('./') && !refPath.startsWith('../'))) return null
+    const baseDir = posix.dirname(fromFile)
+    const norm = posix.normalize(posix.join(baseDir === '.' ? '' : baseDir, refPath)).replace(/^\.\//, '')
+    if (!norm || norm.startsWith('..') || norm.startsWith('/')) return null
+    for (const cand of [norm, `${norm}.json`, `${norm}/tsconfig.json`]) {
+      if (allConfigLikes.has(cand)) return cand
+    }
+    return null
+  }
+
+  const visited = new Set()
+  const loadEffectiveCompilerOptions = (file) => {
+    if (!file || visited.has(file)) return { baseDir: '.', pathsEntries: [] }
+    visited.add(file)
+    const json = readJsonClean(file)
+    if (!json || typeof json !== 'object') return { baseDir: '.', pathsEntries: [] }
+
+    const fileDir = posix.dirname(file)
+    const mergedEntries = []
+
+    // 1. 先合入 extends 父配置（支持字符串与 TS 5.0+ 数组）
+    const extList = Array.isArray(json.extends) ? json.extends : (typeof json.extends === 'string' ? [json.extends] : [])
+    for (const ext of extList) {
+      const parentFile = resolveRelTsconfig(file, ext)
+      if (parentFile) {
+        const parentRes = loadEffectiveCompilerOptions(parentFile)
+        mergedEntries.push(...parentRes.pathsEntries)
+      }
+    }
+
+    // 2. 当前文件的 compilerOptions.paths（按声明该 paths/baseUrl 的配置文件所在目录解析）
+    const co = json.compilerOptions
+    const localBaseUrl = typeof co?.baseUrl === 'string'
+      ? posix.normalize(posix.join(fileDir, co.baseUrl))
+      : fileDir
+    if (co?.paths && typeof co.paths === 'object') {
+      mergedEntries.push({ baseDir: localBaseUrl, paths: co.paths })
+    }
+
+    // 3. Solution-style tsconfig 的 references（如 tsconfig.json -> ./tsconfig.app.json）
+    if (Array.isArray(json.references)) {
+      for (const ref of json.references) {
+        const refFile = resolveRelTsconfig(file, ref?.path)
+        if (refFile) {
+          const refRes = loadEffectiveCompilerOptions(refFile)
+          mergedEntries.push(...refRes.pathsEntries)
+        }
+      }
+    }
+
+    return { baseDir: localBaseUrl, pathsEntries: mergedEntries }
+  }
+
+  const inferred = {}
+  const applyPatternMap = (baseDir, mapObj) => {
+    for (const [pat, rawTarget] of Object.entries(mapObj)) {
+      const targetStr = Array.isArray(rawTarget) ? rawTarget[0] : rawTarget
+      if (typeof targetStr !== 'string') continue
+      if (!pat.endsWith('/*') && !pat.endsWith('*')) continue
+      if (!targetStr.endsWith('/*') && !targetStr.endsWith('*')) continue
+      const key = pat.endsWith('/*') ? pat.slice(0, -2) : pat.slice(0, -1)
+      const valStem = targetStr.endsWith('/*') ? targetStr.slice(0, -2) : targetStr.slice(0, -1)
+      if (!key || key.includes('*')) continue
+      const targetDir = posix.normalize(posix.join(baseDir, valStem)).replace(/\/+$/, '').replace(/^\.\//, '')
+      if (targetDir && targetDir !== '.' && !targetDir.startsWith('..') && !targetDir.startsWith('/')) {
+        inferred[key] = targetDir
+      }
+    }
+  }
+
+  for (const cand of TSCONFIG_CANDIDATES) {
+    if (!allConfigLikes.has(cand)) continue
+    const { pathsEntries } = loadEffectiveCompilerOptions(cand)
+    // 后声明（子配置）覆盖先声明（父 extends 配置）
+    for (const entry of pathsEntries) {
+      applyPatternMap(entry.baseDir, entry.paths)
+    }
+  }
+
+  // 兜底识别 package.json 的 Node 子路径导入（如 "imports": { "#*": "./src/*" } 或 { "#utils/*": "./src/utils/*" }）
+  const pkgJson = readJsonClean('package.json')
+  if (pkgJson?.imports && typeof pkgJson.imports === 'object') {
+    applyPatternMap('.', pkgJson.imports)
+  }
+
   return inferred
 }
 
@@ -226,7 +309,8 @@ export function scanConverge({
       fileContents,
       astImports,
       config: effectiveConfig,
-      sharedSegments: convergeConfig.sharedSegments
+      sharedSegments: convergeConfig.sharedSegments,
+      featureContainers: convergeConfig.featureContainers
     })
     const ownership = summarize(activeSources)
 
@@ -324,6 +408,8 @@ export function scanConverge({
       tool: 'code-converge',
       stage: 'P1-precision',
       project: projectName,
+      sourceRoot: config.sourceRoots?.[0] ?? 'src',
+      healthThresholds: convergeConfig.healthThresholds,
       commit: snap.commit,
       shortCommit: worktreeMode ? `${snap.commit.slice(0, config.shortHashLength ?? 8)}+wt` : snap.commit.slice(0, config.shortHashLength ?? 8),
       worktree: worktreeMode,

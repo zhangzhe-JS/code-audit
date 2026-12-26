@@ -156,11 +156,12 @@ function esc(s) {
 
 function buildHealthAlerts(result) {
   const s = result.summary
+  const th = result.healthThresholds ?? { hotTargets: 3, exactClones: 5, avgSpread: 6 }
   const alerts = []
   if (s.circularCycles > 0) alerts.push(`循环依赖(${s.circularCycles})`)
-  if (s.crossFeatureHotTargets >= 3) alerts.push(`跨模块热点(${s.crossFeatureHotTargets})`)
-  if (s.exactCloneGroups >= 5) alerts.push(`精确克隆(${s.exactCloneGroups})`)
-  if (typeof s.avgFilesPerCommit === 'number' && s.avgFilesPerCommit >= 6) {
+  if (s.crossFeatureHotTargets >= th.hotTargets) alerts.push(`跨模块热点(${s.crossFeatureHotTargets})`)
+  if (s.exactCloneGroups >= th.exactClones) alerts.push(`精确克隆(${s.exactCloneGroups})`)
+  if (typeof s.avgFilesPerCommit === 'number' && s.avgFilesPerCommit >= th.avgSpread) {
     alerts.push(`高扩散(${s.avgFilesPerCommit})`)
   }
   if ((result.engines?.staleAuditSources?.length ?? 0) > 0) {

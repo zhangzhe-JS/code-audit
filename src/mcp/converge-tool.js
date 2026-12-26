@@ -49,7 +49,8 @@ export async function runConvergeCheckBoundary({ root, profile, project, file, t
   const { ownerOf } = createFeatureOwner({
     files: [...existingFiles],
     config,
-    sharedSegments: convergeConfig.sharedSegments
+    sharedSegments: convergeConfig.sharedSegments,
+    featureContainers: convergeConfig.featureContainers
   })
 
   const fileOwner = ownerOf(relFile)

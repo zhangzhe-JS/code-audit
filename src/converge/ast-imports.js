@@ -36,8 +36,8 @@ const TYPE_ONLY_FIELDS = new Set(['typeAnnotation', 'typeParameters', 'superType
 
 function isLocalOrAliasSpec(spec, aliases) {
   if (spec.startsWith('./') || spec.startsWith('../') || spec.startsWith('/')) return true
-  // @/、~/、@@/ 在 npm 规范中不可能是合法包名，未配 aliases 时必须暴露为未解析本地路径而非静默丢弃
-  if (spec.startsWith('@/') || spec.startsWith('~/') || spec.startsWith('@@/')) return true
+  // @/、~/、@@/ 与 Node/Nuxt 子路径导入 #xxx 在 npm 规范中不是第三方包名，未配 aliases 时必须暴露为未解析本地路径而非静默丢弃
+  if (spec.startsWith('@/') || spec.startsWith('~/') || spec.startsWith('@@/') || spec.startsWith('#')) return true
   return Object.keys(aliases).some((a) => spec === a || spec.startsWith(`${a}/`))
 }
 
@@ -209,6 +209,8 @@ function findAstFreeIdentifierLines(program, starts, candidateNames) {
   return { hits, topScope }
 }
 
+const stripQueryAndHash = (s) => s.replace(/\?.*$/, '').replace(/(?<=.)#.*$/, '')
+
 function escapeRe(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
@@ -260,10 +262,13 @@ export function lineOfOffset(starts, pos) {
 
 function tryLoadOxcParser() {
   try {
-    const knip = findKnip()
-    return loadParser(knip.dir)
+    return loadParser()
   } catch {
-    return null
+    try {
+      return loadParser(findKnip().dir)
+    } catch {
+      return null
+    }
   }
 }
 
@@ -517,7 +522,7 @@ export function extractAstImports({ files, declarationFiles = [], extensions = [
       for (const m of code.matchAll(IMPORT_SPEC)) {
         const spec = m[2] ?? m[4]
         if (!spec || spec.includes('${') || !isLocalOrAliasSpec(spec, aliases)) continue
-        const cleaned = spec.replace(/[?#].*$/, '')
+        const cleaned = stripQueryAndHash(spec)
         if (NON_CODE_ASSET_EXT.test(cleaned)) continue
         const resolved = resolveSpec(spec, path, aliases)
         if (resolveUniqueTarget(resolved, sourceSet, extensions) === null) {
@@ -539,6 +544,7 @@ export function extractAstImports({ files, declarationFiles = [], extensions = [
       implicitStats,
       blindSpots: {
         parseErrorsCount: 0,
+        parseErrors: [],
         parseErrorSamples: [],
         unresolvedCodeImportsCount: unresolved.length,
         unresolvedSamples: unresolved.slice(0, auditSampleSize),
@@ -559,7 +565,7 @@ export function extractAstImports({ files, declarationFiles = [], extensions = [
         if (target) {
           addEdge(path, target, line, 'import')
         } else if (isLocalOrAliasSpec(spec, aliases)) {
-          const cleaned = spec.replace(/[?#].*$/, '')
+          const cleaned = stripQueryAndHash(spec)
           if (!NON_CODE_ASSET_EXT.test(cleaned)) unresolved.push({ from: path, line, spec })
         }
       }
@@ -597,7 +603,7 @@ export function extractAstImports({ files, declarationFiles = [], extensions = [
       if (target) {
         addEdge(path, target, item.line, item.kind)
       } else if (isLocalOrAliasSpec(item.spec, aliases)) {
-        const cleaned = item.spec.replace(/[?#].*$/, '')
+        const cleaned = stripQueryAndHash(item.spec)
         if (!NON_CODE_ASSET_EXT.test(cleaned)) {
           unresolved.push({ from: path, line: item.line, spec: item.spec })
         }
@@ -628,6 +634,7 @@ export function extractAstImports({ files, declarationFiles = [], extensions = [
     implicitStats,
     blindSpots: {
       parseErrorsCount: parseErrors.length,
+      parseErrors,
       parseErrorSamples: parseErrors.slice(0, auditSampleSize),
       unresolvedCodeImportsCount: unresolved.length,
       unresolvedSamples: unresolved.slice(0, auditSampleSize),

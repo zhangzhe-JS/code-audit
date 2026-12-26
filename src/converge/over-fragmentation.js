@@ -15,10 +15,11 @@ import { templateOnly } from '../collect/global-components.js'
 import { stripComments } from '../collect/strip-comments.js'
 import { globToRegExp } from '../collect/glob-imports.js'
 
+import { DEFAULT_SPECIAL_FRAGMENT_PATTERNS } from './config.js'
+
 const DATA_ONLY_PATH_RE = /(?:^|\/)(?:constants?|enums?|types?|typings|i18n|locales?|mocks?|styles?|assets|icons?|config)\b|\.(?:constants?|enum|types?|d)\.[jt]s$/i
 const ROUTER_OR_REGISTRY_PARENT_RE = /(?:^|\/)(?:router|routers|routes|plugins?|directives?|bootstrap|stores?)\//i
 const GLOBAL_COMP_INDEX_RE = /(?:^|\/)components\/index\.[mc]?[jt]sx?$/i
-const SPECIAL_FRAGMENT_RE = /(?:^|\/).*(?:mixin|adapter|helper|codec|mapper|payload|formatter|hook|composable)/i
 const HOOK_FILE_RE = /(?:^|\/)use[A-Z][^/]*\.[jt]sx?$/
 const INDEX_BASENAME_RE = /^index\.[a-z]+$/i
 
@@ -146,7 +147,7 @@ function detectThinWrapper({ path, content, effectiveLines, maxLines, outgoingCo
   if (isSfc) {
     // Vue 空壳组件：仅导入 1 个子组件，无自身逻辑/模板控制流，模板极短
     if (outgoingCount !== 1) return null
-    const script = scriptOnly(content)
+    const script = stripComments(scriptOnly(content))
     const hasLogic = /\b(?:methods|computed|watch|data\s*\(|created\s*\(|mounted\s*\(|setup\s*\(|mixins\s*:|emits\s*:|props\s*:|defineProps|defineEmits|ref\s*\(|reactive\s*\(|computed\s*\(|provide\s*\(|inject\s*\(|onMounted\s*\(|onBeforeMount\s*\(|watchEffect\s*\(|useStore\s*\(|useRouter\s*\()\b/.test(script)
     if (hasLogic) return null
     const tplBody = templateOnly(content)
@@ -201,6 +202,7 @@ export function analyzeOverFragmentation({
     singleUseSpecialMaxLines = 200,
     fragmentedParentMinChildren = 3,
     thinWrapperMaxLines = 25,
+    specialFragmentPatterns = DEFAULT_SPECIAL_FRAGMENT_PATTERNS,
     ignore = null
   } = convergeConfig
 
@@ -275,7 +277,7 @@ export function analyzeOverFragmentation({
     if (DATA_ONLY_PATH_RE.test(path)) continue
     if (INDEX_BASENAME_RE.test(posix.basename(path))) continue
 
-    const isSpecial = role === 'Mixin' || role === 'Adapter' || role === 'Hook/Composable' || SPECIAL_FRAGMENT_RE.test(path)
+    const isSpecial = role === 'Mixin' || role === 'Adapter' || role === 'Hook/Composable' || specialFragmentPatterns.some((re) => re.test(path))
     const isMicro = effectiveLines <= microFileMaxLines
     const isSingleUseSpecial = isSpecial && effectiveLines <= singleUseSpecialMaxLines
 

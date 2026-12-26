@@ -1490,3 +1490,111 @@ test('P2 plan 回归：整文件 Composable 克隆自动聚合且定级为 mediu
   const wrapperTask = plan.tasks.find((t) => t.kind === 'wrapper')
   assert.match(wrapperTask.steps[0], /当前静态引用方为 0，请先用 `code-audit` 核实/)
 })
+
+test('代码审查加固：parseError 同数替换不漏报、TopN 截断不丢精确克隆、SFC generic/</script> 字符串与空壳注释剥离、tsconfig extends/#imports 与去硬编码', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'converge-hard5-'))
+  try {
+    gitIn(repo, ['init'])
+
+    // 基线：1 个语法坏文件 brokenA.js + 1 组高分三胞胎克隆（把 duplicateMaxClusters=1 占满）
+    const cloneBody = (fnName) => `export function ${fnName}(price, rate) {\n  if (!Number.isFinite(price) || price <= 0) return 0\n  if (!Number.isFinite(rate) || rate <= 0) return price\n  const raw = price * (1 - rate)\n  const rounded = Number(raw.toFixed(2))\n  return rounded < 0 ? 0 : rounded\n}\n`
+    writeFiles(repo, {
+      'tsconfig.base.json': `{\n  // 带注释的 base 配置\n  "compilerOptions": {\n    "baseUrl": ".",\n    "paths": { "@/*": ["app/*"] }\n  }\n}\n`,
+      'tsconfig.app.json': `{\n  "extends": "./tsconfig.base.json"\n}\n`,
+      'tsconfig.json': `{\n  "files": [],\n  "references": [{ "path": "./tsconfig.app.json" }]\n}\n`,
+      'package.json': JSON.stringify({
+        name: 'hard5-demo',
+        imports: { '#shared/*': './app/utils/*' }
+      }, null, 2),
+      'app/utils/math.js': `export function baseHelper() { return 1 }\n`,
+      'app/contexts/alpha/brokenA.js': `export function broken( { return 1 }\n`,
+      'app/contexts/alpha/c1.js': cloneBody('calcA'),
+      'app/contexts/beta/c2.js': cloneBody('calcB'),
+      'app/contexts/gamma/c3.js': cloneBody('calcC')
+    })
+    gitIn(repo, ['add', '.'])
+    gitIn(repo, ['commit', '-m', 'feat: baseline'])
+
+    // 工作区改动：
+    // 1. 修好 brokenA.js，但新增 brokenB.js（解析错误总数仍是 1 -> 1，验证 check 仍必须抓出 brokenB.js！）
+    // 2. 新增一组 >15 行的重型 submit() 精确克隆（尽管 duplicateMaxClusters=1 被前一组三胞胎占满，且名字叫 submit，仍必须被检出！）
+    // 3. Vue SFC 含 generic="T extends Record<string, any>" + 字符串含 "</script>" + 注释含 "// no methods" 空壳 + #shared 子路径导入 + 未配置 #unknown 盲区
+    const heavySubmit = `export function submit(form, extra) {
+  if (!form || typeof form !== 'object') return null
+  const name = String(form.name ?? '').trim()
+  const code = String(form.code ?? '').trim()
+  if (!name || !code) throw new Error('invalid')
+  const items = Array.isArray(form.items) ? form.items.filter(Boolean) : []
+  let total = 0
+  for (const it of items) {
+    const val = Number(it.amount ?? 0)
+    if (Number.isFinite(val) && val > 0) total += val
+  }
+  const discount = Number(extra?.discount ?? 0)
+  const finalAmount = Math.max(0, total - discount)
+  return {
+    name,
+    code,
+    count: items.length,
+    finalAmount: Number(finalAmount.toFixed(2))
+  }
+}\n`
+
+    writeFiles(repo, {
+      'app/contexts/alpha/brokenA.js': `import { baseHelper } from '#shared/math.js'\nimport { x } from '#unconfigured/foo.js'\nexport function fixedA() { return baseHelper() + x }\n`,
+      'app/contexts/beta/brokenB.js': `export const bad = (\n`,
+      'app/contexts/alpha/formSubmit.js': heavySubmit,
+      'app/contexts/beta/formSubmitCopy.js': heavySubmit,
+      'app/contexts/alpha/GenericComp.vue': `<template><div>{{ tpl }}</div></template>
+<script setup lang="ts" generic="T extends Record<string, any>">
+import { fixedA } from '@/contexts/alpha/brokenA.js'
+const tpl = '<script>alert(1)</script>'
+const count = fixedA()
+</script>\n`,
+      'app/contexts/alpha/ShellWithComment.vue': `<template><GenericComp /></template>
+<script>
+// no methods or computed needed here
+import GenericComp from './GenericComp.vue'
+export default { components: { GenericComp } }
+</script>\n`,
+      'app/contexts/beta/steal.js': `import { fixedA } from '@/contexts/alpha/brokenA.js'\nexport const s = fixedA()\n`,
+      'app/contexts/gamma/steal2.js': `import { fixedA } from '@/contexts/alpha/brokenA.js'\nexport const s2 = fixedA()\n`
+    })
+
+    // 不手写 aliases，完全靠 tsconfig references+extends 与 package.json#imports 自动推导；自定义 sourceRoots=['app'] 与 featureContainers=['contexts']
+    const config = resolveConfig({
+      sourceRoots: ['app'],
+      converge: {
+        duplicateMaxClusters: 1,
+        featureContainers: ['contexts']
+      }
+    })
+
+    const chk = checkConverge({ root: repo, project: 'hard5-demo', config, base: 'HEAD', head: 'WORKTREE' })
+
+    // 1. 解析错误总数 1 -> 1，但新坏的 brokenB.js 精准报 risk
+    assert.ok(chk.findings.some((f) => f.level === 'risk' && f.kind === 'parse-error' && f.file === 'app/contexts/beta/brokenB.js'))
+    // GenericComp.vue 含 generic="T extends Record<string, any>" 与 '</script>' 字符串，0 解析报错
+    assert.ok(!chk.findings.some((f) => f.kind === 'parse-error' && f.file?.endsWith('GenericComp.vue')))
+
+    // 2. 即使 duplicateMaxClusters=1，第 2 组重型 submit() 精确克隆依然被 check 检出
+    assert.ok(chk.findings.some((f) => f.kind === 'new-exact-clone' && f.key.includes('formSubmit.js#submit')))
+
+    // 3. 含 "// no methods" 注释的纯透传组件依然被识别为空壳
+    assert.ok(chk.findings.some((f) => f.kind === 'new-thin-wrapper' && f.file === 'app/contexts/alpha/ShellWithComment.vue'))
+
+    // 4. tsconfig references+extends 的 @/* 和 package.json#imports 的 #shared/* 均成功解析，未配置的 #unconfigured/* 显式暴露为盲区
+    const wtScan = scanConverge({ root: repo, project: 'hard5-demo', config, rev: 'WORKTREE', skipCochange: true })
+    assert.equal(wtScan.crossFeature.blindSpots.unresolvedCodeImportsCount, 1)
+    assert.equal(wtScan.crossFeature.blindSpots.unresolvedSamples[0].spec, '#unconfigured/foo.js')
+
+    // 5. plan 动态跟随 sourceRoots=['app']（推荐 app/utils/ 而非写死 src/utils/），且不丢第 2 组 submit 精确克隆
+    const plan = buildConvergePlan(wtScan, { maxRisk: 'high', top: 20 })
+    const hoistTask = plan.tasks.find((t) => t.kind === 'hoist')
+    assert.ok(hoistTask)
+    assert.match(hoistTask.title, /app\/utils\//)
+    assert.ok(plan.tasks.some((t) => t.kind === 'clone' && t.title.includes('submit')))
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})

@@ -10,12 +10,9 @@
 import { posix } from 'node:path'
 import { globToRegExp } from '../collect/glob-imports.js'
 import { findImportRefs } from '../collect/path-refs.js'
-import { DEFAULT_SHARED_SEGMENTS } from './config.js'
+import { DEFAULT_FEATURE_CONTAINERS, DEFAULT_SHARED_SEGMENTS } from './config.js'
 
-export { DEFAULT_SHARED_SEGMENTS }
-
-/** 常见的业务域容器目录名 */
-const FEATURE_CONTAINERS = new Set(['modules', 'features', 'views', 'pages', 'domains'])
+export { DEFAULT_FEATURE_CONTAINERS, DEFAULT_SHARED_SEGMENTS }
 
 /** 去掉 glob 通配符，提取路径里的确定目录前缀（不以 / 结尾） */
 function staticDirOfPattern(pattern) {
@@ -33,7 +30,7 @@ function staticDirOfPattern(pattern) {
 }
 
 /** 从文件路径中提取一级业务域目录（按目录约定） */
-function inferConventionFeature(file, sourceRoots, containerDirs) {
+function inferConventionFeature(file, sourceRoots, containerDirs, containerSet) {
   for (const root of sourceRoots) {
     const prefix = `${root}/`
     if (!file.startsWith(prefix)) continue
@@ -41,20 +38,20 @@ function inferConventionFeature(file, sourceRoots, containerDirs) {
     const segs = rel.split('/')
     if (segs.length < 2) return null
     const top = segs[0]
-    if (!FEATURE_CONTAINERS.has(top)) return null
-    // src/modules/<name>/... 或 src/features/<name>/... 直接取第二段
-    if (top === 'modules' || top === 'features' || top === 'domains') {
-      if (segs.length < 3) return null // 容器根目录下的零散单文件不当目录特性
-      return `${top}/${segs[1]}`
-    }
+    if (!containerSet.has(top)) return null
     // src/views/<area>/<name>/... 若 <area> 被识别为二级容器（如 src/views/admin），取第三段
     const level2Dir = `${root}/${top}/${segs[1]}`
     if (containerDirs.has(level2Dir)) {
       if (segs.length < 4) return null
       return `${top}/${segs[1]}/${segs[2]}`
     }
+    // 非页面路由型容器（如 modules / features / domains）：容器根目录下的零散单文件不当目录特性
+    if (top !== 'views' && top !== 'pages' && top !== 'app') {
+      if (segs.length < 3) return null
+      return `${top}/${segs[1]}`
+    }
     if (segs.length === 2) {
-      // 直接位于 views/ 或 pages/ 下的单文件页面（如 src/views/Login.vue）按文件名归为独立页面域，避免落入 unassigned
+      // 直接位于 views/、pages/、app/ 下的单文件页面（如 src/views/Login.vue）按文件名归为独立页面域，避免落入 unassigned
       const stem = segs[1].replace(/\.[a-z0-9]+$/i, '')
       return stem ? `${top}/${stem}` : null
     }
@@ -85,11 +82,19 @@ function mergeFeatureNames(names) {
  * @param {object} [opts.config]  code-audit / code-converge 配置
  * @param {string[]} [opts.sharedSegments] 自定义公共目录段
  */
-export function createFeatureOwner({ files, fileContents = null, astImports = null, config = {}, sharedSegments = DEFAULT_SHARED_SEGMENTS }) {
+export function createFeatureOwner({
+  files,
+  fileContents = null,
+  astImports = null,
+  config = {},
+  sharedSegments = DEFAULT_SHARED_SEGMENTS,
+  featureContainers = DEFAULT_FEATURE_CONTAINERS
+}) {
   const sourceRoots = config.sourceRoots?.length ? config.sourceRoots : ['src']
   const menus = Array.isArray(config.menus) ? config.menus : []
   const aliases = config.aliases ?? {}
   const sharedSet = new Set(sharedSegments)
+  const containerSet = new Set(featureContainers)
 
   const globalMatchers = menus
     .filter((m) => m.global)
@@ -121,7 +126,7 @@ export function createFeatureOwner({ files, fileContents = null, astImports = nu
   }
   // 顶级容器目录本身（如 src/views、src/modules）也属于容器，不可整目录归给单个菜单
   for (const root of sourceRoots) {
-    for (const c of FEATURE_CONTAINERS) containerDirs.add(`${root}/${c}`)
+    for (const c of containerSet) containerDirs.add(`${root}/${c}`)
   }
 
   const isSharedPath = (file) => {
@@ -131,7 +136,7 @@ export function createFeatureOwner({ files, fileContents = null, astImports = nu
       const segs = file.slice(prefix.length).split('/')
       if (segs.length >= 2 && sharedSet.has(segs[0])) return true
       // 容器目录下直接挂载的公共目录（如 src/views/components/、src/pages/shared/）同样属于共享目录
-      if (segs.length >= 3 && FEATURE_CONTAINERS.has(segs[0]) && sharedSet.has(segs[1])) return true
+      if (segs.length >= 3 && containerSet.has(segs[0]) && sharedSet.has(segs[1])) return true
     }
     return false
   }
@@ -152,7 +157,7 @@ export function createFeatureOwner({ files, fileContents = null, astImports = nu
         const prefix = `${root}/`
         if (!dir.startsWith(prefix)) continue
         const segs = dir.slice(prefix.length).split('/')
-        if ((segs[0] === 'modules' || segs[0] === 'features' || segs[0] === 'domains') && segs.length >= 2) {
+        if (containerSet.has(segs[0]) && segs[0] !== 'views' && segs[0] !== 'pages' && segs.length >= 2) {
           featureDir = `${root}/${segs[0]}/${segs[1]}`
         } else if ((segs[0] === 'views' || segs[0] === 'pages') && segs.length >= 3 && containerDirs.has(`${root}/${segs[0]}/${segs[1]}`)) {
           featureDir = `${root}/${segs[0]}/${segs[1]}/${segs[2]}`
@@ -195,7 +200,7 @@ export function createFeatureOwner({ files, fileContents = null, astImports = nu
         : findImportRefs({ files: wrapperFiles, targets: files, aliases })
       const importedDirsByWrapper = new Map()
       for (const [target, list] of refs) {
-        const conv = inferConventionFeature(target, sourceRoots, containerDirs)
+        const conv = inferConventionFeature(target, sourceRoots, containerDirs, containerSet)
         if (!conv) continue
         // 还原出带 sourceRoot 的完整目录路径（如 src/modules/channelManagement）
         const targetDir = sourceRoots.map((r) => `${r}/${conv}`).find((d) => target.startsWith(`${d}/`))
@@ -271,7 +276,7 @@ export function createFeatureOwner({ files, fileContents = null, astImports = nu
     }
 
     // 5. 目录约定回退（无 profile 或未登记的新业务目录）
-    const conv = inferConventionFeature(file, sourceRoots, containerDirs)
+    const conv = inferConventionFeature(file, sourceRoots, containerDirs, containerSet)
     if (conv) {
       const res = { scope: 'feature', feature: conv, source: 'convention' }
       cache.set(file, res)

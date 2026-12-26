@@ -19,7 +19,7 @@ import { codeOf, lineAt } from './source-text.js'
  *   import 里的路径不设（文件名真有带空格的）
  */
 export function resolveSpec(spec, from, aliases, { text = false } = {}) {
-  let p = spec.replace(/[?#].*$/, '')
+  let p = spec.replace(/\?.*$/, '').replace(/(?<=.)#.*$/, '')
   if (text) p = p.trim()
   if (p.trim() === '' || (text && /\s/.test(p)) || /^[a-z]+:/i.test(p)) return null // 文字里带空格的是句子，http: 等是网址
   if (p.startsWith('./') || p.startsWith('../')) {

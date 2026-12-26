@@ -16,18 +16,19 @@ import { scriptOnly, SFC_EXTENSIONS } from '../collect/source-text.js'
 import { loadParser } from '../api/extract.js'
 import { langForFile, lineOfOffset, lineStartsOf } from './ast-imports.js'
 
+import { DEFAULT_GENERIC_SHORT_FN_NAMES, DEFAULT_SKIP_DUPLICATE_FN_NAMES } from './config.js'
+
 const SKIP_PATH_RE = /(?:^|\/)(?:api|apis|i18n|locales?|mocks?|constants?|enums?|types?|typings|styles?|assets|icons?|router|routers|tests?|__tests__)\//i
-const SKIP_GENERIC_FN_NAMES = new Set([
-  'default', 'data', 'created', 'mounted', 'beforeDestroy', 'beforeUnmount',
-  'destroyed', 'unmounted', 'render', 'setup', 'install', 'constructor',
-  'handler', 'get', 'set', 'init', 'reset', 'clear', 'close', 'open', 'submit', 'cancel', 'confirm'
-])
 
 function tryLoadOxcParser() {
   try {
-    return loadParser(findKnip().dir)
+    return loadParser()
   } catch {
-    return null
+    try {
+      return loadParser(findKnip().dir)
+    } catch {
+      return null
+    }
   }
 }
 
@@ -190,7 +191,13 @@ function unwrapOptionsObject(node) {
 }
 
 /** 从单个文件 AST 中提取顶层函数、React 组件/Composable 内一层业务子函数、Vue Options API 方法、导出对象与类方法 */
-function extractFunctionsFromProgram(program, filePath, code, starts, { minLines, minNodes }) {
+function extractFunctionsFromProgram(program, filePath, code, starts, {
+  minLines,
+  minNodes,
+  skipFnSet = new Set(DEFAULT_SKIP_DUPLICATE_FN_NAMES),
+  genericShortSet = new Set(DEFAULT_GENERIC_SHORT_FN_NAMES),
+  genericFnMaxLines = 15
+}) {
   const fns = []
   const body = program?.body ?? []
   const seenSpan = new Set()
@@ -216,11 +223,12 @@ function extractFunctionsFromProgram(program, filePath, code, starts, { minLines
       }
     }
 
-    if (!name || SKIP_GENERIC_FN_NAMES.has(name)) return
+    if (!name || skipFnSet.has(name)) return
     const spanKey = `${fnNode.start ?? 0}:${fnNode.end ?? 0}`
     if (seenSpan.has(spanKey)) return
     const lineCount = endLine - startLine + 1
     if (lineCount < minLines) return
+    if (genericShortSet.has(name) && lineCount <= genericFnMaxLines) return
 
     const fp = fingerprintBody(fnNode.body)
     if (fp.nodeCount < minNodes) return
@@ -375,7 +383,8 @@ export function collectFunctionCatalog({
     const owner = ownerOf(path)
     const fns = extractFunctionsFromProgram(program, path, code, starts, {
       minLines: 1,
-      minNodes: 1
+      minNodes: 1,
+      genericFnMaxLines: 0
     })
     for (const fn of fns) {
       catalog.push({
@@ -394,19 +403,25 @@ export function collectFunctionCatalog({
   return catalog
 }
 
-export function analyzeDuplicateFunctions({ files, ownerOf, convergeConfig, parsedPrograms = null, deadFiles = null }) {
+export function analyzeDuplicateFunctions({ files, ownerOf, convergeConfig = {}, parsedPrograms = null, deadFiles = null }) {
   const {
     duplicateMinLines = 6,
     duplicateMinNodes = 25,
     duplicateStructThreshold = 0.78,
-    duplicateMaxClusters = 30
+    duplicateMaxClusters = 30,
+    genericFnMaxLines = 15,
+    skipDuplicateFnNames = DEFAULT_SKIP_DUPLICATE_FN_NAMES,
+    genericShortFnNames = DEFAULT_GENERIC_SHORT_FN_NAMES
   } = convergeConfig
+  const skipFnSet = new Set(skipDuplicateFnNames)
+  const genericShortSet = new Set(genericShortFnNames)
 
   const parser = parsedPrograms ? null : tryLoadOxcParser()
   if (!parsedPrograms && !parser) {
     return {
       engine: 'unavailable',
       summary: { scannedFunctions: 0, exactCloneGroups: 0, twinCandidateGroups: 0, pairCount: 0, clusterCount: 0 },
+      exactCloneClusters: [],
       clusters: [],
       pairs: []
     }
@@ -447,7 +462,10 @@ export function analyzeDuplicateFunctions({ files, ownerOf, convergeConfig, pars
 
     const fns = extractFunctionsFromProgram(program, path, code, starts, {
       minLines: duplicateMinLines,
-      minNodes: duplicateMinNodes
+      minNodes: duplicateMinNodes,
+      skipFnSet,
+      genericShortSet,
+      genericFnMaxLines
     })
     for (const fn of fns) {
       const owner = ownerOf(path)
@@ -610,16 +628,19 @@ export function analyzeDuplicateFunctions({ files, ownerOf, convergeConfig, pars
     c.id = `D${i + 1}`
   })
 
+  const exactCloneClusters = clusters.filter((c) => c.kind === 'exact-clone')
+
   return {
     engine: 'oxc-parser',
     options: { duplicateMinLines, duplicateMinNodes, duplicateStructThreshold },
     summary: {
       scannedFunctions: allFns.length,
-      exactCloneGroups: clusters.filter((c) => c.kind === 'exact-clone').length,
+      exactCloneGroups: exactCloneClusters.length,
       twinCandidateGroups: clusters.filter((c) => c.kind === 'twin-candidate').length,
       pairCount: publicPairs.length,
       clusterCount: clusters.length
     },
+    exactCloneClusters,
     clusters: clusters.slice(0, duplicateMaxClusters),
     pairs: publicPairs.slice(0, 100)
   }

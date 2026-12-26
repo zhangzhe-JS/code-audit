@@ -37,15 +37,21 @@ export const DEFAULT_IGNORE_CALLS = Object.freeze([
 
 let oxcParser = null
 /**
- * 加载 oxc-parser：它是 knip 的依赖，从 knip 的安装目录解析
- * @param {string} knipDir
+ * 加载 oxc-parser：优先从自身直接依赖解析，失败时再回退从 knip 安装目录解析
+ * @param {string|null} [knipDir]
  */
-export function loadParser(knipDir) {
-  if (!oxcParser) {
-    const require = createRequire(join(knipDir, 'package.json'))
-    oxcParser = require('oxc-parser')
+export function loadParser(knipDir = null) {
+  if (oxcParser) return oxcParser
+  try {
+    const selfReq = createRequire(import.meta.url)
+    oxcParser = selfReq('oxc-parser')
+    return oxcParser
+  } catch (selfErr) {
+    if (!knipDir) throw selfErr
+    const knipReq = createRequire(join(knipDir, 'package.json'))
+    oxcParser = knipReq('oxc-parser')
+    return oxcParser
   }
-  return oxcParser
 }
 
 /**

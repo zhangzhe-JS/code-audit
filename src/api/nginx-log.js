@@ -6,12 +6,15 @@
  * - 匹配规则：精确路径优先于参数模板（{}），参数模板按通配段越少越优先，避免静态路径与参数路径撞车
  * - 忽略 404 请求（防扫描器噪音）
  */
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs'
 import { basename, join } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import { gunzipSync } from 'node:zlib'
 
 const LOG_LINE_RE = /^(\S+) \S+ \S+ \[([^\]]+)\] "([A-Z]+) ([^"\s]+) [^"]+" (\d{3})/
+const REQUEST_FIELD_RE = /^([A-Z]+)\s+([^\s]+)/
 const MONTHS = { Jan: '01', Feb: '02', Mar: '03', Apr: '04', May: '05', Jun: '06', Jul: '07', Aug: '08', Sep: '09', Oct: '10', Nov: '11', Dec: '12' }
+const CHUNK_SIZE = 64 * 1024
 
 /**
  * 收集日志文件列表：支持文件或目录（目录只读顶层 .log 和 .log.gz）
@@ -39,18 +42,30 @@ export function collectLogFiles(inputs) {
 }
 
 /**
- * 解析 Nginx 默认时间格式（如 09/Dec/2026:15:06:27 +0800）→ { ms, date: 'YYYY-MM-DD', iso: 'YYYY-MM-DD HH:mm:ss' }
+ * 解析 Nginx 默认时间格式（如 09/Dec/2026:15:06:27 +0800）或 ISO-8601（如 2026-12-09T15:06:27+08:00）
+ * → { ms, date: 'YYYY-MM-DD', iso: 'YYYY-MM-DD HH:mm:ss' }
  * @param {string} raw
  */
 export function parseNginxTime(raw) {
-  const m = /^(\d{2})\/([A-Za-z]{3})\/(\d{4}):(\d{2}:\d{2}:\d{2})\s*([+-]\d{4})?$/.exec(raw.trim())
-  if (!m) return null
-  const month = MONTHS[m[2]]
-  if (!month) return null
-  const date = `${m[3]}-${month}-${m[1]}`
-  const tz = m[5] ? `${m[5].slice(0, 3)}:${m[5].slice(3)}` : 'Z'
-  const ms = Date.parse(`${date}T${m[4]}${tz}`)
-  return Number.isNaN(ms) ? null : { ms, date, iso: `${date} ${m[4]}` }
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  const trimmed = raw.trim()
+  const m = /^(\d{2})\/([A-Za-z]{3})\/(\d{4}):(\d{2}:\d{2}:\d{2})\s*([+-]\d{4})?$/.exec(trimmed)
+  if (m) {
+    const month = MONTHS[m[2]]
+    if (!month) return null
+    const date = `${m[3]}-${month}-${m[1]}`
+    const tz = m[5] ? `${m[5].slice(0, 3)}:${m[5].slice(3)}` : 'Z'
+    const ms = Date.parse(`${date}T${m[4]}${tz}`)
+    return Number.isNaN(ms) ? null : { ms, date, iso: `${date} ${m[4]}` }
+  }
+  const isoMatch = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})/.exec(trimmed)
+  if (isoMatch) {
+    const ms = Date.parse(trimmed)
+    if (!Number.isNaN(ms)) {
+      return { ms, date: isoMatch[1], iso: `${isoMatch[1]} ${isoMatch[2]}` }
+    }
+  }
+  return null
 }
 
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -94,9 +109,82 @@ function stripPrefix(uri, prefixes) {
   return { stripped: uri, matched: false }
 }
 
-function readLogText(file) {
-  const buf = readFileSync(file)
-  return file.endsWith('.gz') ? gunzipSync(buf).toString('utf8') : buf.toString('utf8')
+/**
+ * 分块按行读取 .log / .log.gz，避免一次性 .toString('utf8') 在 >512MB 大日志上触发 V8 ERR_STRING_TOO_LONG
+ */
+function forEachLogLine(file, onLine) {
+  const decoder = new StringDecoder('utf8')
+  let carry = ''
+  const feedText = (text) => {
+    let start = 0
+    let nl
+    while ((nl = text.indexOf('\n', start)) !== -1) {
+      const piece = text.slice(start, nl)
+      const fullLine = carry ? carry + piece : piece
+      carry = ''
+      onLine(fullLine.endsWith('\r') ? fullLine.slice(0, -1) : fullLine)
+      start = nl + 1
+    }
+    if (start < text.length) {
+      carry += text.slice(start)
+    }
+  }
+
+  if (file.endsWith('.gz')) {
+    const unzipped = gunzipSync(readFileSync(file))
+    for (let offset = 0; offset < unzipped.length; offset += CHUNK_SIZE) {
+      feedText(decoder.write(unzipped.subarray(offset, Math.min(offset + CHUNK_SIZE, unzipped.length))))
+    }
+  } else {
+    const fd = openSync(file, 'r')
+    const buf = Buffer.allocUnsafe(CHUNK_SIZE)
+    try {
+      let bytesRead
+      while ((bytesRead = readSync(fd, buf, 0, CHUNK_SIZE, null)) > 0) {
+        feedText(decoder.write(buf.subarray(0, bytesRead)))
+      }
+    } finally {
+      closeSync(fd)
+    }
+  }
+  const rest = carry + decoder.end()
+  if (rest) onLine(rest.endsWith('\r') ? rest.slice(0, -1) : rest)
+}
+
+/**
+ * 解析单行日志：兼容标准 Nginx Combined 格式与常见企业 JSON 格式网关日志
+ */
+function parseLogLine(line) {
+  const m = LOG_LINE_RE.exec(line)
+  if (m) {
+    const [, ip, rawTime, method, rawUri, statusStr] = m
+    return { ip, rawTime, method, rawUri, status: Number(statusStr), statusStr }
+  }
+  const trimmed = line.trimStart()
+  if (!trimmed.startsWith('{')) return null
+  try {
+    const obj = JSON.parse(trimmed)
+    if (!obj || typeof obj !== 'object') return null
+    const ip = String(obj.remote_addr ?? obj.client_ip ?? obj.ip ?? '-')
+    const rawTime = String(obj.time_iso8601 ?? obj.time_local ?? obj['@timestamp'] ?? obj.timestamp ?? obj.time ?? '')
+    const rawStatus = obj.status ?? obj.http_status ?? obj.response_status
+    const status = Number(rawStatus)
+    if (!Number.isInteger(status) || status < 100) return null
+
+    let method = typeof obj.request_method === 'string' ? obj.request_method.toUpperCase() : (typeof obj.method === 'string' ? obj.method.toUpperCase() : '')
+    let rawUri = typeof obj.request_uri === 'string' ? obj.request_uri : (typeof obj.uri === 'string' ? obj.uri : (typeof obj.path === 'string' ? obj.path : ''))
+    if ((!method || !rawUri) && typeof obj.request === 'string') {
+      const rm = REQUEST_FIELD_RE.exec(obj.request.trim())
+      if (rm) {
+        if (!method) method = rm[1]
+        if (!rawUri) rawUri = rm[2]
+      }
+    }
+    if (!method || !rawUri) return null
+    return { ip, rawTime, method, rawUri, status, statusStr: String(status) }
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -123,21 +211,19 @@ export function matchNginxLogs({ rows, files, prefixes = ['/api'] }) {
 
   for (const file of files) {
     const name = basename(file)
-    const lines = readLogText(file).split('\n')
     let fileLines = 0
     let fileApiLines = 0
-    for (const line of lines) {
-      if (!line) continue
+    forEachLogLine(file, (line) => {
+      if (!line) return
       totalLines++
       fileLines++
-      const m = LOG_LINE_RE.exec(line)
-      if (!m) continue
-      const [, ip, rawTime, method, rawUri, statusStr] = m
-      const status = Number(statusStr)
+      const rec = parseLogLine(line)
+      if (!rec) return
+      const { ip, rawTime, method, rawUri, status, statusStr } = rec
       const dedupeKey = `${ip}\t${rawTime}\t${method}\t${rawUri}\t${statusStr}`
       if (seen.has(dedupeKey)) {
         dedupedLines++
-        continue
+        return
       }
       seen.add(dedupeKey)
       const t = parseNginxTime(rawTime)
@@ -150,14 +236,14 @@ export function matchNginxLogs({ rows, files, prefixes = ['/api'] }) {
       const cleanPath = stripped.replace(/\/+$/, '') || '/'
       if (status === 404) {
         if (hasPrefix) ignored404++
-        continue
+        return
       }
       const row = match(method, cleanPath) ?? (hasPrefix ? null : match(method, uriNoQuery.replace(/\/+$/, '') || '/'))
       if (hasPrefix || row) {
         apiLines++
         fileApiLines++
       }
-      if (!row) continue
+      if (!row) return
       const cur = hits.get(row.key) ?? { count: 0, lastSeenMs: -Infinity, lastSeen: null, sources: new Set() }
       cur.count++
       if (t && t.ms >= cur.lastSeenMs) {
@@ -166,7 +252,7 @@ export function matchNginxLogs({ rows, files, prefixes = ['/api'] }) {
       }
       cur.sources.add(name)
       hits.set(row.key, cur)
-    }
+    })
     fileSummaries.push({ name, path: file, lines: fileLines, apiLines: fileApiLines })
   }
 

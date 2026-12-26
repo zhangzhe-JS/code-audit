@@ -43,16 +43,101 @@ export function readString(code, i) {
 }
 
 /**
+ * 扫描 SFC 中的 <script> 块正文区间（[bodyStart, bodyEnd]）：
+ * - 跳过 HTML 注释 <!-- ... --> 中的废弃 <script>
+ * - 解析开始标签时跳过引号属性值，兼容 Vue 3.3+ `generic="T extends Foo<Bar>"` 中的 `>`
+ * - 正确跳过自闭合 `<script src="./a.ts" />`，避免吞并后续标签
+ * - 扫描脚本正文时跳过 JS 字符串/模板字符串与注释，防止字符串字面量包含 `"</script>"` 时提前截断
+ */
+function findSfcScriptBodyRanges(content) {
+  const ranges = []
+  const len = content.length
+  let i = 0
+
+  const skipJsQuoted = (pos, quote) => {
+    let j = pos + 1
+    while (j < len) {
+      const c = content[j]
+      if (c === '\\') {
+        j += 2
+      } else if (c === quote) {
+        return j + 1
+      } else if (quote !== '`' && c === '\n') {
+        return j
+      } else {
+        j++
+      }
+    }
+    return len
+  }
+
+  while (i < len) {
+    if (content.startsWith('<!--', i)) {
+      const endComment = content.indexOf('-->', i + 4)
+      i = endComment === -1 ? len : endComment + 3
+      continue
+    }
+    if (content[i] === '<' && /^<script(?=[>\s/])/i.test(content.slice(i, i + 8))) {
+      let j = i + 7
+      let inAttrQuote = null
+      while (j < len) {
+        const ch = content[j]
+        if (inAttrQuote) {
+          if (ch === inAttrQuote) inAttrQuote = null
+        } else if (ch === '"' || ch === "'") {
+          inAttrQuote = ch
+        } else if (ch === '>') {
+          break
+        }
+        j++
+      }
+      if (j >= len) break
+      // 检查是否为自闭合 <script ... />
+      let k = j - 1
+      while (k > i && /\s/.test(content[k])) k--
+      if (content[k] === '/') {
+        i = j + 1
+        continue
+      }
+      const bodyStart = j + 1
+      let p = bodyStart
+      let bodyEnd = len
+      let nextPos = len
+      while (p < len) {
+        const c = content[p]
+        if (c === "'" || c === '"' || c === '`') {
+          p = skipJsQuoted(p, c)
+        } else if (c === '/' && content[p + 1] === '/') {
+          const nl = content.indexOf('\n', p + 2)
+          p = nl === -1 ? len : nl + 1
+        } else if (c === '/' && content[p + 1] === '*') {
+          const close = content.indexOf('*/', p + 2)
+          p = close === -1 ? len : close + 2
+        } else if (c === '<' && /^<\/script\s*>/i.test(content.slice(p, p + 16))) {
+          const closeMatch = /^<\/script\s*>/i.exec(content.slice(p, p + 16))
+          bodyEnd = p
+          nextPos = p + closeMatch[0].length
+          break
+        } else {
+          p++
+        }
+      }
+      ranges.push([bodyStart, bodyEnd])
+      i = nextPos
+      continue
+    }
+    i++
+  }
+  return ranges
+}
+
+/**
  * 只保留 <script> 块里的内容，其余部分换成同样多的空行，行号不变
  * .astro 的代码写在开头的 --- 之间，也一并保留
  * @param {string} content
  */
 export function scriptOnly(content) {
-  const keep = []
-  for (const m of content.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
-    const start = m.index + m[0].indexOf('>') + 1
-    keep.push([start, start + m[1].length])
-  }
+  const keep = findSfcScriptBodyRanges(content)
   const fm = content.match(/^---\r?\n([\s\S]*?)\r?\n---/)
   if (fm) {
     const start = content.indexOf('\n') + 1 // 第一行 --- 之后

@@ -50,10 +50,11 @@ function isStatefulModuleFile(filePath) {
   return /\.(?:vue|svelte)$/i.test(filePath) || COMPOSABLE_OR_MIXIN_RE.test(filePath)
 }
 
-function suggestHoistDir(filePath) {
-  if (/\.(?:vue|svelte|[jt]sx)$/i.test(filePath)) return 'src/components/'
-  if (COMPOSABLE_OR_MIXIN_RE.test(filePath)) return 'src/composables/'
-  return 'src/utils/'
+function suggestHoistDir(filePath, sourceRoot = 'src') {
+  const root = String(sourceRoot || 'src').replace(/\/+$/, '')
+  if (/\.(?:vue|svelte|[jt]sx)$/i.test(filePath)) return `${root}/components/`
+  if (COMPOSABLE_OR_MIXIN_RE.test(filePath)) return `${root}/composables/`
+  return `${root}/utils/`
 }
 
 function esc(s) {
@@ -72,6 +73,7 @@ export function buildConvergePlan(scanResult, { kinds = null, maxRisk = 'high', 
   }
   const maxRiskRank = RISK_ORDER[maxRisk]
   const project = scanResult.project
+  const sourceRoot = String(scanResult.sourceRoot || 'src').replace(/\/+$/, '')
   const verifyCmd = `npm run converge:verify -- --project ${project}`
   const tasks = []
 
@@ -154,7 +156,7 @@ export function buildConvergePlan(scanResult, { kinds = null, maxRisk = 'high', 
   // 3. hoist：热点私有文件下沉公共目录
   if (allowedKinds.has('hoist')) {
     for (const t of scanResult.crossFeature?.hotTargets ?? []) {
-      const destDir = suggestHoistDir(t.target)
+      const destDir = suggestHoistDir(t.target, sourceRoot)
       const isCodeUtil = !/\.(?:vue|svelte|[jt]sx)$/i.test(t.target)
       const risk = isCodeUtil ? 'low' : 'medium'
       tasks.push({
@@ -180,10 +182,12 @@ export function buildConvergePlan(scanResult, { kinds = null, maxRisk = 'high', 
     }
   }
 
-  // 4. clone：合并 100% 精确克隆函数（不把 twin-candidate 纳入自动改造计划）
+  // 4. clone：合并 100% 精确克隆函数（直接消费未截断的 exactCloneClusters，不漏大仓第 31+ 组精确克隆；不把 twin-candidate 纳入自动改造计划）
   // 当同一组文件共享 >= 3 个 100% 精确克隆函数时，自动聚合成 1 条“整文件 / Composable 复用收敛”任务，避免拆成多条刷屏
   if (allowedKinds.has('clone')) {
-    const exactClusters = (scanResult.duplicateFunctions?.clusters ?? []).filter((c) => c.kind === 'exact-clone')
+    const exactClusters = Array.isArray(scanResult.duplicateFunctions?.exactCloneClusters)
+      ? scanResult.duplicateFunctions.exactCloneClusters
+      : (scanResult.duplicateFunctions?.clusters ?? []).filter((c) => c.kind === 'exact-clone')
     const byFileGroup = new Map()
     for (const c of exactClusters) {
       const uniqueFiles = [...new Set(c.members.map((m) => m.file))].sort()
@@ -201,7 +205,7 @@ export function buildConvergePlan(scanResult, { kinds = null, maxRisk = 'high', 
       const hasStateful = groupFiles.some(isStatefulModuleFile)
       const baseNames = [...new Set(groupFiles.map((f) => posix.basename(f)))]
       const label = baseNames.length === 1 ? baseNames[0] : baseNames.slice(0, 2).join(' / ')
-      const targetDir = hasStateful ? 'src/composables/' : 'src/utils/'
+      const targetDir = hasStateful ? `${sourceRoot}/composables/` : `${sourceRoot}/utils/`
       const fnNames = [...new Set(groupClusters.flatMap((c) => c.members.map((m) => m.name)))].slice(0, 8)
       const crossFeature = groupClusters.some((c) => c.crossFeature)
 
@@ -246,7 +250,7 @@ export function buildConvergePlan(scanResult, { kinds = null, maxRisk = 'high', 
       const risk = (!hasStateful && (sharedExported || allNonStateful)) ? 'low' : 'medium'
       const canonical = sharedMember ?? c.members[0]
       const others = c.members.filter((m) => m !== canonical)
-      const targetDir = hasStateful ? 'src/composables/' : 'src/utils/'
+      const targetDir = hasStateful ? `${sourceRoot}/composables/` : `${sourceRoot}/utils/`
       tasks.push({
         id: '',
         kind: 'clone',

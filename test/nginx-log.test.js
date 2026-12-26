@@ -95,3 +95,40 @@ test('matchNginxLogs：精确路径优先于参数模板、支持 .log.gz、跨�
   assert.match(csv, /日志调用次数,日志最后调用日期,日志来源/)
   assert.match(csv, /1,2026-12-12,day2\.log\.gz/)
 })
+
+test('matchNginxLogs：支持企业 JSON 格式网关日志与 ISO-8601 时间戳及分块读取', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'code-audit-nginx-json-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  const jsonLines = [
+    JSON.stringify({
+      remote_addr: '10.1.0.1',
+      time_iso8601: '2026-12-20T09:30:00+08:00',
+      request_method: 'get',
+      request_uri: '/api/user/export?format=xlsx',
+      status: 200
+    }),
+    JSON.stringify({
+      client_ip: '10.1.0.2',
+      '@timestamp': '2026-12-22T18:15:00Z',
+      request: 'POST /api/order/create HTTP/1.1',
+      http_status: '200'
+    }),
+    JSON.stringify({
+      remote_addr: '10.1.0.3',
+      time_iso8601: '2026-12-22T19:00:00+08:00',
+      request: 'GET /api/user/404 HTTP/1.1',
+      status: 404
+    })
+  ].join('\n') + '\n'
+
+  writeFileSync(join(dir, 'gateway.log'), jsonLines)
+  const baseReport = buildApiReport([makeApiResult()])
+  const matched = matchNginxLogs({ rows: baseReport.rows, files: collectLogFiles([dir]), prefixes: ['/api'] })
+
+  assert.equal(matched.hits.get('GET /user/export')?.count, 1)
+  assert.equal(matched.hits.get('POST /order/create')?.count, 1)
+  assert.equal(matched.ignored404, 1)
+  assert.equal(matched.window.from, '2026-12-20')
+  assert.equal(matched.window.to, '2026-12-22')
+})

@@ -18,6 +18,23 @@ export const DEFAULT_SHARED_SEGMENTS = Object.freeze([
   'bootstrap', 'shims', 'config', 'mock', 'mocks', 'tests', 'test', '__tests__'
 ])
 
+export const DEFAULT_FEATURE_CONTAINERS = Object.freeze([
+  'modules', 'features', 'views', 'pages', 'domains'
+])
+
+export const DEFAULT_SPECIAL_FRAGMENT_PATTERNS = Object.freeze([
+  /(?:^|\/).*(?:mixin|adapter|helper|codec|mapper|payload|formatter|hook|composable)/i
+])
+
+export const DEFAULT_SKIP_DUPLICATE_FN_NAMES = Object.freeze([
+  'default', 'data', 'created', 'mounted', 'beforeDestroy', 'beforeUnmount',
+  'destroyed', 'unmounted', 'render', 'setup', 'install', 'constructor'
+])
+
+export const DEFAULT_GENERIC_SHORT_FN_NAMES = Object.freeze([
+  'handler', 'get', 'set', 'init', 'reset', 'clear', 'close', 'open', 'submit', 'cancel', 'confirm'
+])
+
 export const DEFAULT_NOISE_SUBJECT_PATTERNS = Object.freeze([
   /^(?:style|chore|build|ci|docs)(?:\([^)]*\))?:/i,
   /\b(?:prettier|eslint|lint(?:\s+fix)?|format(?:ting)?)\b/i,
@@ -69,14 +86,28 @@ export const DEFAULT_CONVERGE_CONFIG = Object.freeze({
   duplicateMinNodes: 25,
   duplicateStructThreshold: 0.78,
   duplicateMaxClusters: 30,
+  // 通用动作名（如 submit/confirm/init）仅在行数 <= genericFnMaxLines 时按样板跳过，避免漏掉大型重复表单提交逻辑
+  genericFnMaxLines: 15,
+  skipDuplicateFnNames: DEFAULT_SKIP_DUPLICATE_FN_NAMES,
+  genericShortFnNames: DEFAULT_GENERIC_SHORT_FN_NAMES,
   // 过滤账单与盲区抽样数量
   auditSampleSize: 5,
+  // 业务域一级容器目录名（支持 Next.js 'app'、DDD 'contexts' 等按项目覆盖）
+  featureContainers: DEFAULT_FEATURE_CONTAINERS,
   // 公共目录白名单
   sharedSegments: DEFAULT_SHARED_SEGMENTS,
+  // 一次性抽象角色路径/文件名匹配正则（支持 RegExp 或字符串）
+  specialFragmentPatterns: DEFAULT_SPECIAL_FRAGMENT_PATTERNS,
   // 噪音提交正则（支持 RegExp 或字符串）
   noiseSubjectPatterns: DEFAULT_NOISE_SUBJECT_PATTERNS,
   // 共变分析忽略路径正则（支持 RegExp 或字符串）
   cochangeIgnorePatterns: DEFAULT_COCHANGE_IGNORE_PATTERNS,
+  // 工作区 SUMMARY.md 健康告警阈值（可按大仓/小仓调整）
+  healthThresholds: Object.freeze({
+    hotTargets: 3,
+    exactClones: 5,
+    avgSpread: 6
+  }),
   // 项目级人工豁免白名单（命中项不会静默吞掉，会在报告附录 B 显式列出）
   ignore: Object.freeze({
     thinWrappers: Object.freeze([]),
@@ -154,13 +185,29 @@ export function resolveConvergeConfig(profileOverrides = null, cliOverrides = nu
       thinWrappers: [...DEFAULT_CONVERGE_CONFIG.ignore.thinWrappers],
       singleUseFiles: [...DEFAULT_CONVERGE_CONFIG.ignore.singleUseFiles],
       crossFeature: [...DEFAULT_CONVERGE_CONFIG.ignore.crossFeature]
-    }
+    },
+    healthThresholds: { ...DEFAULT_CONVERGE_CONFIG.healthThresholds }
   }
 
   for (const layer of layers) {
-    const { tiers, ignore, ...rest } = layer
+    const { tiers, ignore, healthThresholds, ...rest } = layer
     for (const [k, v] of Object.entries(rest)) {
       if (v !== undefined) merged[k] = v
+    }
+    if (healthThresholds !== undefined) {
+      if (!isPlainObject(healthThresholds)) {
+        errors.push('converge.healthThresholds 必须是对象，如 { hotTargets: 3, exactClones: 5, avgSpread: 6 }')
+      } else {
+        for (const hKey of Object.keys(healthThresholds)) {
+          if (!(hKey in DEFAULT_CONVERGE_CONFIG.healthThresholds)) {
+            errors.push(`converge.healthThresholds 不认识的字段：${hKey}（仅支持 hotTargets、exactClones、avgSpread）`)
+            continue
+          }
+          if (healthThresholds[hKey] !== undefined) {
+            merged.healthThresholds[hKey] = healthThresholds[hKey]
+          }
+        }
+      }
     }
     if (ignore !== undefined) {
       if (!isPlainObject(ignore)) {
@@ -223,7 +270,13 @@ export function resolveConvergeConfig(profileOverrides = null, cliOverrides = nu
   checkInt(merged.duplicateMinNodes, 'duplicateMinNodes', 10, errors)
   checkRatio(merged.duplicateStructThreshold, 'duplicateStructThreshold', errors)
   checkInt(merged.duplicateMaxClusters, 'duplicateMaxClusters', 1, errors)
+  checkInt(merged.genericFnMaxLines, 'genericFnMaxLines', 0, errors)
   checkInt(merged.auditSampleSize, 'auditSampleSize', 0, errors)
+  checkInt(merged.healthThresholds.hotTargets, 'healthThresholds.hotTargets', 1, errors)
+  checkInt(merged.healthThresholds.exactClones, 'healthThresholds.exactClones', 1, errors)
+  if (typeof merged.healthThresholds.avgSpread !== 'number' || !Number.isFinite(merged.healthThresholds.avgSpread) || merged.healthThresholds.avgSpread <= 0) {
+    errors.push('converge.healthThresholds.avgSpread 必须是 > 0 的数字')
+  }
 
   for (const tKey of ['high', 'watch']) {
     const t = merged.tiers[tKey]
@@ -236,6 +289,18 @@ export function resolveConvergeConfig(profileOverrides = null, cliOverrides = nu
   if (!Array.isArray(merged.sharedSegments) || !merged.sharedSegments.every((s) => typeof s === 'string' && s.trim() !== '')) {
     errors.push('converge.sharedSegments 必须是非空字符串数组')
   }
+  if (!Array.isArray(merged.featureContainers) || merged.featureContainers.length === 0 || !merged.featureContainers.every((s) => typeof s === 'string' && s.trim() !== '')) {
+    errors.push('converge.featureContainers 必须是非空字符串数组')
+  }
+  for (const fnListKey of ['skipDuplicateFnNames', 'genericShortFnNames']) {
+    if (!Array.isArray(merged[fnListKey]) || !merged[fnListKey].every((s) => typeof s === 'string' && s.trim() !== '')) {
+      errors.push(`converge.${fnListKey} 必须是字符串数组`)
+    }
+  }
+
+  const specialFragmentPatterns = Array.isArray(merged.specialFragmentPatterns)
+    ? merged.specialFragmentPatterns.map((p) => toRegExp(p, 'converge.specialFragmentPatterns', errors)).filter(Boolean)
+    : (errors.push('converge.specialFragmentPatterns 必须是数组'), [])
 
   const noiseSubjectPatterns = Array.isArray(merged.noiseSubjectPatterns)
     ? merged.noiseSubjectPatterns.map((p) => toRegExp(p, 'converge.noiseSubjectPatterns', errors)).filter(Boolean)
@@ -291,8 +356,13 @@ export function resolveConvergeConfig(profileOverrides = null, cliOverrides = nu
       watch: Object.freeze({ ...merged.tiers.watch })
     }),
     sharedSegments: Object.freeze([...merged.sharedSegments]),
+    featureContainers: Object.freeze([...merged.featureContainers]),
+    skipDuplicateFnNames: Object.freeze([...merged.skipDuplicateFnNames]),
+    genericShortFnNames: Object.freeze([...merged.genericShortFnNames]),
+    specialFragmentPatterns: Object.freeze(specialFragmentPatterns),
     noiseSubjectPatterns: Object.freeze(noiseSubjectPatterns),
     cochangeIgnorePatterns: Object.freeze(cochangeIgnorePatterns),
+    healthThresholds: Object.freeze({ ...merged.healthThresholds }),
     ignore: Object.freeze({
       thinWrappers: Object.freeze([...merged.ignore.thinWrappers]),
       singleUseFiles: Object.freeze([...merged.ignore.singleUseFiles]),

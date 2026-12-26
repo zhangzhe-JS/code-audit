@@ -36,10 +36,16 @@ function pairSig(a, b) {
   return a < b ? `${a}\0${b}` : `${b}\0${a}`
 }
 
+function getExactCloneClusters(result) {
+  if (Array.isArray(result?.duplicateFunctions?.exactCloneClusters)) {
+    return result.duplicateFunctions.exactCloneClusters
+  }
+  return (result?.duplicateFunctions?.clusters ?? []).filter((c) => c.kind === 'exact-clone')
+}
+
 function collectExactClonePairs(result) {
   const pairSet = new Set()
-  for (const c of result?.duplicateFunctions?.clusters ?? []) {
-    if (c.kind !== 'exact-clone') continue
+  for (const c of getExactCloneClusters(result)) {
     const keys = c.members.map(memberKey)
     for (let i = 0; i < keys.length; i++) {
       for (let j = i + 1; j < keys.length; j++) {
@@ -89,16 +95,17 @@ export function compareConverge({ before, after, changedFiles = null, options = 
     findings.push({ level, kind, key, detail, ...extra })
   }
 
-  // 1. 新增解析失败文件（risk：语法坏了会导致静默漏报）
-  const beforeParseErrFiles = new Set((before.crossFeature?.blindSpots?.parseErrorsSamples ?? []).map((x) => x.file))
-  const afterParseErrSamples = after.crossFeature?.blindSpots?.parseErrorsSamples ?? []
-  for (const err of afterParseErrSamples) {
+  // 1. 新增解析失败文件（risk：语法坏了会导致静默漏报；优先消费全量 parseErrors，回退兼容 parseErrorSamples）
+  const beforeParseErrList = before.crossFeature?.blindSpots?.parseErrors ?? before.crossFeature?.blindSpots?.parseErrorSamples ?? []
+  const afterParseErrList = after.crossFeature?.blindSpots?.parseErrors ?? after.crossFeature?.blindSpots?.parseErrorSamples ?? []
+  const beforeParseErrFiles = new Set(beforeParseErrList.map((x) => x.file))
+  for (const err of afterParseErrList) {
     if (!beforeParseErrFiles.has(err.file)) {
       add('risk', 'parse-error', err.file, `文件 \`${err.file}\` 解析失败（${err.message ?? '语法错误'}），增量检查结果可能不完整`, { file: err.file })
     }
   }
   if (
-    afterParseErrSamples.length === 0 &&
+    afterParseErrList.length === 0 &&
     (after.crossFeature?.blindSpots?.parseErrorsCount ?? 0) > (before.crossFeature?.blindSpots?.parseErrorsCount ?? 0)
   ) {
     add('risk', 'parse-error', 'parse-errors', `解析报错文件数由 ${before.crossFeature.blindSpots.parseErrorsCount} 增加到 ${after.crossFeature.blindSpots.parseErrorsCount}`)
@@ -164,11 +171,10 @@ export function compareConverge({ before, after, changedFiles = null, options = 
     }
   }
 
-  // 4. 新增 100% 精确克隆函数（warn，排除未涉及改动文件且仅因 TopN 截断浮现的历史克隆）
+  // 4. 新增 100% 精确克隆函数（warn，直接消费未截断的 exactCloneClusters，防止大仓 >30 组时漏报或假消除）
   const beforeClonePairs = collectExactClonePairs(before)
   const afterClonePairs = collectExactClonePairs(after)
-  for (const c of after.duplicateFunctions?.clusters ?? []) {
-    if (c.kind !== 'exact-clone') continue
+  for (const c of getExactCloneClusters(after)) {
     const keys = c.members.map(memberKey)
     let hasNewPair = false
     let touchesChanged = changedSet === null || changedSet.size === 0
@@ -193,8 +199,7 @@ export function compareConverge({ before, after, changedFiles = null, options = 
       )
     }
   }
-  for (const c of before.duplicateFunctions?.clusters ?? []) {
-    if (c.kind !== 'exact-clone') continue
+  for (const c of getExactCloneClusters(before)) {
     const keys = c.members.map(memberKey)
     let anyRemain = false
     for (let i = 0; i < keys.length; i++) {
