@@ -90,5 +90,21 @@ export default {
     reviewedDynamic: [{ from: 'src/utils/image.js', fn: 'loadImage', reason: '地址是后端返回的图片链接' }],
     sdk: [{ method: 'POST', path: '/login', package: '@your/auth-sdk', via: ['createAuth'], note: 'SDK 内部发的登录请求' }],
     examples: [{ raw: '/order/list?page=1', expect: 'GET /order/list' }] // 规则自带的测试，每次扫描先跑
+  },
+
+  // ---------- converge（活代码架构收敛体检 & 增量门禁）用 ----------
+  // 可选：不写时使用 src/converge/config.js 默认值；命中 ignore 的项会在报告附录 B 显式列出，不会静默吞掉
+  converge: {
+    days: 180,
+    ignore: {
+      // 路由约定的错误状态页等合理保留的纯透传壳文件（相对仓库根目录 glob）
+      thinWrappers: ['src/views/error-state/*.vue'],
+      // 明确允许保留的一次性小文件（相对仓库根目录 glob）
+      singleUseFiles: [],
+      // 经评审确认允许的跨业务域引用（reason 必填，会写入报告附录 B）
+      crossFeature: [
+        { from: 'src/views/order/**', target: 'src/views/billing/sharedHelper.js', reason: '过渡期共享，排期统一抽离' }
+      ]
+    }
   }
 }

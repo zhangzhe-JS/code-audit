@@ -161,9 +161,54 @@ node bin/code-audit.js check --root . --profile profiles/my-app.js --base origin
 # 在已有结果中查询接口影响、相似接口或文件信息
 node bin/code-audit.js query --dir reports/my-app --api "GET /x/{}"
 
-# 启动 MCP stdio 服务，供 AI 编码工具查询与 check_change
+# 启动 MCP stdio 服务（推荐用 --workspace 一键登记所有本地项目并同时启用 code-audit 与 code-converge 工具）
+node bin/code-audit.js mcp --workspace profiles/workspace.js
+# 或手动指定结果目录与项目：
 node bin/code-audit.js mcp --dir reports/my-app [--check ../my-app::profiles/my-app.js]
 ```
+
+### 5. 架构收敛体检与增量门禁（`code-converge`）
+
+独立入口，用于对**活代码**做确定性架构体检（同步循环依赖、跨业务域私有引用、跨目录重复造轮子、过度拆分/空壳层、Git 共变耦合），默认只读不改动目标仓库：
+
+```bash
+# 批量体检 profiles/workspace.js 中全部项目（输出 SUMMARY.md，并自动对比上一份历史报告生成 changes.md）
+npm run converge
+npm run converge -- --project app-a,app-b             # 仅体检指定项目
+npm run converge -- --config <path> --no-sync         # 指定工作区文件 / 跳过远端 fetch
+
+# 单仓模式
+node bin/code-converge.js --repo ../my-app --profile profiles/my-app.js --out reports/converge-my-app
+
+# P1 增量架构门禁（只报净新增问题，默认 Soft Gate 不阻断；加 --fail-on risk|warn 开启 CI 硬门禁）
+npm run converge:check -- --project app-a --head WORKTREE                      # 本地检查未提交改动（HEAD → WORKTREE）
+npm run converge:check -- --project app-a --base origin/master --fail-on risk  # CI / MR 对比目标分支
+
+# P2 存量受控收敛工作流（生成低风险高收益任务包 → 人工/AI 改造 → 验收旧债消除与构建）
+npm run converge:plan -- --project app-a --risk low --top 10                   # 生成 P2 任务包（支持 --kind cycle,wrapper,hoist,clone,fragment）
+npm run converge:verify -- --project app-a --head WORKTREE [--build] [--test]  # 验收旧债消除、无新增风险并可选跑构建/测试
+```
+
+> **在业务仓给 AI 编码工具接入 MCP（源头少造债 + P2 受控收敛，标准 stdio MCP 协议，任意支持 MCP 的客户端通用）**：
+> ```json
+> {
+>   "mcpServers": {
+>     "code-audit": {
+>       "command": "node",
+>       "args": [
+>         "<code-audit 绝对路径>/bin/code-audit.js",
+>         "mcp",
+>         "--workspace",
+>         "<code-audit 绝对路径>/profiles/workspace.js"
+>       ]
+>     }
+>   }
+> }
+> ```
+> 建议在业务仓的 AI 规则文件里加入 3 条极简约定：
+> 1. 新建工具函数前，先调用 `converge_find_similar` 检查公共目录是否已有现成实现；
+> 2. 跨目录新增 `import` 前，先调用 `converge_check_boundary` 确认不越界；
+> 3. 改完代码提交前，调用 `converge_check_change` 跑一次未提交增量自检（做存量整理时可先调 `converge_refactor_plan` 领取低风险任务）。
 
 ---
 

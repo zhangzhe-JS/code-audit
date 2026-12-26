@@ -11,6 +11,10 @@ import { loadAuditEvidence } from '../src/converge/audit-evidence.js'
 import { scanConverge } from '../src/converge/index.js'
 import { formatConvergeMarkdown } from '../src/converge/report.js'
 import { defaultConvergeOutDir, runWorkspaceConverge } from '../src/converge/workspace.js'
+import { checkConverge, formatConvergeCheckMarkdown, shouldFailConvergeCheck } from '../src/converge/check.js'
+import { buildConvergePlan, formatConvergePlanMarkdown } from '../src/converge/plan.js'
+import { verifyConverge, formatConvergeVerifyMarkdown } from '../src/converge/verify.js'
+import { handle } from '../src/mcp/server.js'
 import { runConvergeCli } from '../bin/code-converge.js'
 import { resolveConfig } from '../src/core/config.js'
 
@@ -1079,4 +1083,410 @@ test('工作区模式：批量扫描多项目、自动复用 ws.cacheDir、生�
   } finally {
     rmSync(base, { recursive: true, force: true })
   }
+})
+
+test('P1-a 增量门禁：支持 WORKTREE 未提交检测、历史旧债与行号漂移不误报、分级门禁与消除统计', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'converge-check-'))
+  try {
+    const repo = join(base, 'demo-app')
+    mkdirSync(repo, { recursive: true })
+    gitIn(repo, ['init'])
+
+    // 基线提交：故意埋入 1 条历史跨模块引用 + 1 个历史纯透传空壳
+    writeFiles(repo, {
+      'src/features/billing/secret.js': 'export function billingSecret() { return 1 }\nexport function billingOther() { return 2 }\n',
+      'src/features/order/oldCross.js': `import { billingSecret } from '@/features/billing/secret.js'\nexport function oldFn() { return billingSecret() }\n`,
+      'src/features/order/oldWrapper.js': `export * from './realLogic.js'\n`,
+      'src/features/order/realLogic.js': `export function calcPrice(price, rate) {\n  if (!Number.isFinite(price) || price <= 0) return 0\n  if (!Number.isFinite(rate) || rate <= 0) return price\n  const raw = price * (1 - rate)\n  const rounded = Number(raw.toFixed(2))\n  return rounded < 0 ? 0 : rounded\n}\n`,
+      'src/features/report/entry.js': `export function reportEntry() { return 'ok' }\n`
+    })
+    gitIn(repo, ['add', '.'])
+    gitIn(repo, ['commit', '-m', 'feat: baseline with legacy debt'])
+    const baseRev = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim()
+
+    // 在工作区制造增量改动（尚未 commit）：
+    // 1. 给历史 oldCross.js 顶部加 3 行注释（行号漂移，不应误报为新增跨模块引用）
+    // 2. 删除历史 oldWrapper.js（应计入 resolved 消除项）
+    // 3. 新增同步循环依赖 cycleA <-> cycleB（应报 risk）
+    // 4. 新增跨业务域私有引用 report -> billing（应报 warn）
+    // 5. 新增 100% 精确克隆函数 computeDiscount（应报 warn）
+    // 6. 新增纯透传空壳 newShell.js（应报 info）
+    // 7. 新增碎片父文件 BigPage.vue 独占 3 个微文件（应报 warn）
+    writeFiles(repo, {
+      'src/features/order/oldCross.js': `// line 1\n// line 2\n// line 3\nimport { billingSecret } from '@/features/billing/secret.js'\nexport function oldFn() { return billingSecret() }\n`,
+      'src/features/report/cycleA.js': `import { b } from './cycleB.js'\nexport function a() { return b() + 1 }\n`,
+      'src/features/report/cycleB.js': `import { a } from './cycleA.js'\nexport function b() { return a() + 1 }\n`,
+      'src/features/report/newCross.js': `import { billingOther } from '@/features/billing/secret.js'\nexport function useOther() { return billingOther() }\n`,
+      'src/features/report/cloneFn.js': `export function computeDiscount(amount, ratio) {\n  if (!Number.isFinite(amount) || amount <= 0) return 0\n  if (!Number.isFinite(ratio) || ratio <= 0) return amount\n  const res = amount * (1 - ratio)\n  const fixed = Number(res.toFixed(2))\n  return fixed < 0 ? 0 : fixed\n}\n`,
+      'src/features/report/newShell.js': `export * from './entry.js'\n`,
+      'src/features/report/BigPage.vue': `<template><div /></template>\n<script>\nimport x1 from './sub1.js'\nimport x2 from './sub2.js'\nimport x3 from './sub3.js'\nexport default { methods: { run() { return [x1(), x2(), x3()] } } }\n</script>\n`,
+      'src/features/report/sub1.js': 'export default function sub1() { return 1 }\n',
+      'src/features/report/sub2.js': 'export default function sub2() { return 2 }\n',
+      'src/features/report/sub3.js': 'export default function sub3() { return 3 }\n'
+    })
+    rmSync(join(repo, 'src/features/order/oldWrapper.js'))
+
+    const config = resolveConfig({ aliases: { '@': 'src' } })
+
+    // A. 先用 WORKTREE 检查未提交改动
+    const wtRes = checkConverge({ root: repo, project: 'demo-app', config, base: 'HEAD', head: 'WORKTREE' })
+    assert.equal(wtRes.head.worktree, true)
+    // 历史 oldCross.js 行号漂移绝不误报
+    assert.ok(!wtRes.findings.some((f) => f.kind === 'new-cross-feature' && f.from === 'src/features/order/oldCross.js'))
+    // 5 类净新增问题全部抓准
+    assert.ok(wtRes.findings.some((f) => f.level === 'risk' && f.kind === 'new-circular-dep'))
+    assert.ok(wtRes.findings.some((f) => f.level === 'warn' && f.kind === 'new-cross-feature' && f.from === 'src/features/report/newCross.js'))
+    assert.ok(wtRes.findings.some((f) => f.level === 'warn' && f.kind === 'new-exact-clone'))
+    assert.ok(wtRes.findings.some((f) => f.level === 'warn' && f.kind === 'new-fragmented-parent' && f.parent === 'src/features/report/BigPage.vue'))
+    assert.ok(wtRes.findings.some((f) => f.level === 'info' && f.kind === 'new-thin-wrapper' && f.file === 'src/features/report/newShell.js'))
+    // 删除历史空壳记入 resolved
+    assert.ok(wtRes.resolved.some((r) => r.kind === 'thin-wrapper' && r.key === 'src/features/order/oldWrapper.js'))
+
+    // Soft Gate vs 硬门禁
+    assert.equal(shouldFailConvergeCheck(wtRes, null), false)
+    assert.equal(shouldFailConvergeCheck(wtRes, 'risk'), true)
+    assert.equal(shouldFailConvergeCheck(wtRes, 'warn'), true)
+
+    const md = formatConvergeCheckMarkdown(wtRes)
+    assert.match(md, /需处理（risk）/)
+    assert.match(md, /本次顺手消除的存量架构债/)
+
+    // B. 提交后用 CLI check --base <baseRev> --head HEAD 验证落盘 JSON/Markdown 与 Soft Gate 退出码
+    gitIn(repo, ['add', '-A'])
+    gitIn(repo, ['commit', '-m', 'feat: incremental changes'])
+    const profileFile = join(base, 'demo.profile.js')
+    writeFileSync(profileFile, `export default { aliases: { '@': 'src' } }\n`)
+    const outJson = join(base, 'check.json')
+    const outMd = join(base, 'check.md')
+
+    const prevExit = process.exitCode
+    process.exitCode = undefined
+    const cliRes = await runConvergeCli([
+      'check',
+      '--repo', repo,
+      '--profile', profileFile,
+      '--base', baseRev,
+      '--head', 'HEAD',
+      '--out', outJson,
+      '--markdown', outMd
+    ])
+    assert.equal(process.exitCode, undefined, '默认 Soft Gate 不应把 exitCode 设为 1')
+    process.exitCode = prevExit
+    assert.equal(cliRes.summary.risk, 1)
+    assert.ok(existsSync(outJson))
+    assert.ok(existsSync(outMd))
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('P1-b MCP 集成：converge_check_boundary / converge_find_similar / converge_check_change 与安全边界', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'converge-mcp-'))
+  try {
+    const repo = join(base, 'demo-app')
+    mkdirSync(repo, { recursive: true })
+    gitIn(repo, ['init'])
+
+    writeFiles(repo, {
+      'src/utils/money.js': `export function formatMoney(val, currency = 'CNY') {\n  return currency + ' ' + Number(val || 0).toFixed(2)\n}\n`,
+      'src/features/billing/secret.js': `export function secretTax() { return 0.06 }\nexport function formatMoneyLocal(v) { return String(v) }\n`,
+      'src/features/billing/exempt.js': `export function exemptHelper() { return 1 }\n`,
+      'src/features/order/OrderList.vue': `<template><div /></template>\n<script>export default { name: 'OrderList' }</script>\n`
+    })
+    gitIn(repo, ['add', '.'])
+    gitIn(repo, ['commit', '-m', 'feat: init mcp converge fixture'])
+
+    const profileFile = join(base, 'demo.profile.js')
+    writeFileSync(profileFile, `export default {
+  aliases: { '@': 'src' },
+  converge: {
+    ignore: {
+      crossFeature: [
+        { from: 'src/features/order/**', target: 'src/features/billing/exempt.js', reason: '约定的临时共享接口' }
+      ]
+    }
+  }
+}\n`)
+
+    const projects = new Map([['demo-app', { root: repo, profile: profileFile }]])
+    const ctx = { dir: null, projects }
+
+    const call = (name, args) => handle({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name, arguments: args }
+    }, ctx)
+
+    // 1. tools/list 自动提示当前已登记的项目名，减少 AI 猜项目名试错
+    const listResp = await handle({ jsonrpc: '2.0', id: 0, method: 'tools/list' }, ctx)
+    const boundaryTool = listResp.result.tools.find((t) => t.name === 'converge_check_boundary')
+    assert.match(boundaryTool.inputSchema.properties.project.description, /当前已登记：demo-app/)
+
+    // 2. 安全边界：未登记项目拒绝、非法 git rev 拒绝
+    const unreg = await call('converge_check_boundary', { project: 'unknown', file: 'src/a.js' })
+    assert.equal(unreg.result.isError, true)
+    assert.match(unreg.result.content[0].text, /没有登记这个项目/)
+
+    const badRev = await call('converge_check_change', { project: 'demo-app', base: '--exec=evil' })
+    assert.equal(badRev.result.isError, true)
+    assert.match(badRev.result.content[0].text, /提交写法不对/)
+
+    // 2. converge_check_boundary：查尚未落盘的新建文件路径
+    const b1 = JSON.parse((await call('converge_check_boundary', {
+      project: 'demo-app',
+      file: 'src/features/order/NewOrderCard.vue',
+      target: 'src/features/billing/secret.js'
+    })).result.content[0].text)
+    assert.equal(b1.owner.feature, 'features/order')
+    assert.equal(b1.importCheck.verdict, 'cross-feature-private')
+
+    const b2 = JSON.parse((await call('converge_check_boundary', {
+      project: 'demo-app',
+      file: 'src/features/order/NewOrderCard.vue',
+      target: 'src/features/billing/exempt.js'
+    })).result.content[0].text)
+    assert.equal(b2.importCheck.verdict, 'ignored')
+    assert.equal(b2.importCheck.ignoreReason, '约定的临时共享接口')
+
+    const b3 = JSON.parse((await call('converge_check_boundary', {
+      project: 'demo-app',
+      file: 'src/features/order/NewOrderCard.vue',
+      target: 'src/utils/money.js'
+    })).result.content[0].text)
+    assert.equal(b3.importCheck.verdict, 'allowed')
+
+    // 3. converge_find_similar：公共目录 shared 导出函数优先推荐
+    const sim = JSON.parse((await call('converge_find_similar', {
+      project: 'demo-app',
+      query: 'formatMoney'
+    })).result.content[0].text)
+    assert.ok(sim.matches.length >= 1)
+    assert.equal(sim.matches[0].file, 'src/utils/money.js')
+    assert.equal(sim.matches[0].name, 'formatMoney')
+    assert.equal(sim.matches[0].scope, 'shared')
+
+    // 4. converge_check_change：工作区新写一处跨模块引用，无需 commit 即可检出
+    writeFiles(repo, {
+      'src/features/order/newDirty.js': `import { secretTax } from '@/features/billing/secret.js'\nexport const t = secretTax()\n`
+    })
+    const chg = JSON.parse((await call('converge_check_change', { project: 'demo-app' })).result.content[0].text)
+    assert.equal(chg.head.worktree, true)
+    assert.equal(chg.summary.warn, 1)
+    assert.equal(chg.findings[0].kind, 'new-cross-feature')
+    assert.match(chg.markdown, /newDirty\.js/)
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('工作区趋势对比 changes.md：自动对比上一份历史报告并汇总新增与消除项', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'converge-changes-'))
+  try {
+    const repo = join(base, 'app-a')
+    mkdirSync(repo, { recursive: true })
+    gitIn(repo, ['init'])
+    writeFiles(repo, {
+      'src/features/billing/secret.js': 'export function s() { return 1 }\n',
+      'src/features/order/real.js': 'export function r() { return 2 }\n',
+      'src/features/order/shell.js': 'export * from "./real.js"\n'
+    })
+    gitIn(repo, ['add', '.'])
+    gitIn(repo, ['commit', '-m', 'feat: v1'])
+
+    const profilePath = join(base, 'p.js')
+    writeFileSync(profilePath, `export default { aliases: { '@': 'src' } }\n`)
+    const wsPath = join(base, 'ws.js')
+    writeFileSync(wsPath, `export default {
+  projects: [{ name: 'app-a', root: ${JSON.stringify(repo)}, profile: ${JSON.stringify(profilePath)} }]
+}\n`)
+
+    const reportsBase = join(base, 'reports')
+    const out1 = join(reportsBase, 'report-2026-12-25')
+    const r1 = await runWorkspaceConverge({ configPath: wsPath, outDir: out1, log: () => {} })
+    assert.equal(r1.changesFile, null)
+
+    // 删掉旧空壳 shell.js，同时新增跨模块引用
+    rmSync(join(repo, 'src/features/order/shell.js'))
+    writeFiles(repo, {
+      'src/features/order/cross.js': 'import { s } from "@/features/billing/secret.js"\nexport const v = s()\n'
+    })
+    gitIn(repo, ['add', '-A'])
+    gitIn(repo, ['commit', '-m', 'feat: v2'])
+
+    const out2 = join(reportsBase, 'report-2026-12-26')
+    const r2 = await runWorkspaceConverge({ configPath: wsPath, outDir: out2, log: () => {} })
+    assert.ok(r2.changesFile && existsSync(r2.changesFile))
+    assert.equal(r2.changes.totals.newWarn, 1)
+    assert.equal(r2.changes.totals.resolved, 1)
+
+    const changesMd = readFileSync(r2.changesFile, 'utf8')
+    assert.match(changesMd, /report-2026-12-25/)
+    assert.match(changesMd, /消除存量债/)
+    const summaryMd = readFileSync(r2.summaryFile, 'utf8')
+    assert.match(summaryMd, /changes\.md/)
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('P2 受控收敛任务包（plan + MCP converge_refactor_plan）与验收闭环（verify）', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'converge-p2-'))
+  try {
+    const repo = join(base, 'p2-app')
+    mkdirSync(repo, { recursive: true })
+    gitIn(repo, ['init'])
+
+    writeFiles(repo, {
+      'src/features/a/cycle1.js': 'import { c2 } from "./cycle2.js"\nexport function c1() { return c2() }\n',
+      'src/features/a/cycle2.js': 'import { c1 } from "./cycle1.js"\nexport function c2() { return c1() }\n',
+      'src/features/a/real.js': 'export function realA() { return 1 }\n',
+      'src/features/a/shell.js': 'export * from "./real.js"\n',
+      'src/utils/calc.js': `export function calcFee(price, rate) {\n  if (!Number.isFinite(price) || price <= 0) return 0\n  if (!Number.isFinite(rate) || rate <= 0) return price\n  const raw = price * (1 - rate)\n  const rounded = Number(raw.toFixed(2))\n  return rounded < 0 ? 0 : rounded\n}\n`,
+      'src/features/b/dupCalc.js': `export function computeFee(amount, ratio) {\n  if (!Number.isFinite(amount) || amount <= 0) return 0\n  if (!Number.isFinite(ratio) || ratio <= 0) return amount\n  const res = amount * (1 - ratio)\n  const fixed = Number(res.toFixed(2))\n  return fixed < 0 ? 0 : fixed\n}\n`
+    })
+    gitIn(repo, ['add', '.'])
+    gitIn(repo, ['commit', '-m', 'feat: p2 baseline'])
+
+    const profilePath = join(base, 'p2.profile.js')
+    writeFileSync(profilePath, `export default { aliases: { '@': 'src' } }\n`)
+    const config = resolveConfig({ aliases: { '@': 'src' } })
+
+    // 1. 生成 P2 任务包：低风险优先（wrapper + shared clone 在 low，非 barrel cycle 在 medium）
+    const scan = scanConverge({ root: repo, project: 'p2-app', config, skipCochange: true })
+    const fullPlan = buildConvergePlan(scan, { maxRisk: 'high', top: 10 })
+    assert.ok(fullPlan.tasks.length >= 3)
+    assert.equal(fullPlan.tasks[0].risk, 'low')
+    assert.ok(fullPlan.tasks.some((t) => t.kind === 'wrapper'))
+    assert.ok(fullPlan.tasks.some((t) => t.kind === 'clone'))
+    assert.ok(fullPlan.tasks.some((t) => t.kind === 'cycle'))
+
+    const lowOnly = buildConvergePlan(scan, { maxRisk: 'low', top: 10 })
+    assert.ok(lowOnly.tasks.every((t) => t.risk === 'low'))
+    const planMd = formatConvergePlanMarkdown(fullPlan)
+    assert.match(planMd, /P2-1/)
+    assert.match(planMd, /build\/类型检查不能证明逻辑等价/)
+
+    // 2. 通过 MCP 调用 converge_refactor_plan
+    const projects = new Map([['p2-app', { root: repo, profile: profilePath }]])
+    const mcpResp = await handle({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'converge_refactor_plan', arguments: { project: 'p2-app', risk: 'low', top: 5 } }
+    }, { dir: null, projects })
+    const mcpPlan = JSON.parse(mcpResp.result.content[0].text)
+    assert.ok(mcpPlan.tasks.length >= 2)
+    assert.ok(mcpPlan.tasks.every((t) => t.risk === 'low'))
+
+    // 3. 执行一刀真实小步收敛（移除空壳 shell.js + 解开循环依赖），再跑 verifyConverge 验收
+    rmSync(join(repo, 'src/features/a/shell.js'))
+    writeFiles(repo, {
+      'src/features/a/cycle2.js': 'export function c2() { return 42 }\n'
+    })
+
+    const vPass = await verifyConverge({
+      root: repo,
+      project: 'p2-app',
+      config,
+      base: 'HEAD',
+      head: 'WORKTREE',
+      runBuild: true,
+      runTest: true
+    })
+    assert.equal(vPass.passed, true)
+    assert.equal(vPass.check.summary.risk, 0)
+    assert.ok(vPass.check.summary.resolvedCount >= 2)
+    assert.ok(vPass.check.resolved.some((r) => r.kind === 'circular-dep'))
+    assert.ok(vPass.check.resolved.some((r) => r.kind === 'thin-wrapper' && r.key === 'src/features/a/shell.js'))
+    assert.equal(vPass.skipped.length, 2, '未配置 build/test 应显式记为 skipped')
+    const vMd = formatConvergeVerifyMarkdown(vPass)
+    assert.match(vMd, /✅ 验收通过/)
+    assert.match(vMd, /已验证消除的存量架构债/)
+
+    // 4. 模拟构建命令失败时，verifyConverge 必须判不通过
+    const vFail = await verifyConverge({
+      root: repo,
+      project: 'p2-app',
+      config: resolveConfig({ aliases: { '@': 'src' }, verify: { build: 'fake-build' } }),
+      base: 'HEAD',
+      head: 'WORKTREE',
+      runBuild: true,
+      commandRunner: async (cmd) => ({ command: cmd, ok: false, exitCode: 1, timedOut: false, durationMs: 50, output: 'Build error', signals: 'Build error', truncated: false })
+    })
+    assert.equal(vFail.passed, false)
+    assert.equal(vFail.commandsPassed, false)
+
+    // 5. 回归：基线本身存在历史失败单测时，0 新增失败且通过数未降应判通过；新增失败时必须拦住
+    const baseOut = ' FAIL  src/tests/old.test.js > old failing case\n Tests  1 failed | 99 passed (100)\n'
+    const fakeWs = () => ({ dir: join(base, 'fake-ws'), cleanup: () => {} })
+    const vHistRedPass = await verifyConverge({
+      root: repo,
+      project: 'p2-app',
+      config: resolveConfig({ aliases: { '@': 'src' }, verify: { test: 'vitest run' } }),
+      base: 'HEAD',
+      head: 'WORKTREE',
+      runTest: true,
+      useBaselineCache: false,
+      workspaceFactory: fakeWs,
+      commandRunner: async () => ({ command: 'vitest run', ok: false, exitCode: 1, timedOut: false, durationMs: 100, output: baseOut, signals: baseOut, truncated: false })
+    })
+    assert.equal(vHistRedPass.passed, true)
+    assert.equal(vHistRedPass.commands[0].baselineCompared, true)
+    assert.equal(vHistRedPass.commands[0].baselineFailedCount, 1)
+    assert.match(formatConvergeVerifyMarkdown(vHistRedPass), /基线原有 1 项历史失败，本次 0 新增失败/)
+
+    const worseOut = ' FAIL  src/tests/old.test.js > old failing case\n FAIL  src/tests/new.test.js > newly broken\n Tests  2 failed | 98 passed (100)\n'
+    let callIdx = 0
+    const vHistRedFail = await verifyConverge({
+      root: repo,
+      project: 'p2-app',
+      config: resolveConfig({ aliases: { '@': 'src' }, verify: { test: 'vitest run' } }),
+      base: 'HEAD',
+      head: 'WORKTREE',
+      runTest: true,
+      useBaselineCache: false,
+      workspaceFactory: fakeWs,
+      commandRunner: async () => {
+        const out = callIdx++ === 0 ? worseOut : baseOut
+        return { command: 'vitest run', ok: false, exitCode: 1, timedOut: false, durationMs: 100, output: out, signals: out, truncated: false }
+      }
+    })
+    assert.equal(vHistRedFail.passed, false)
+    assert.ok(vHistRedFail.commands[0].newFailures.some((x) => x.includes('newly broken')))
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('P2 plan 回归：整文件 Composable 克隆自动聚合且定级为 medium，0 引用空壳提示先用 code-audit 核实', () => {
+  const mockScan = {
+    project: 'agg-demo',
+    commit: '1111111111111111111111111111111111111111',
+    shortCommit: '11111111',
+    circularDeps: { cycles: [] },
+    crossFeature: { hotTargets: [] },
+    overFragmentation: {
+      fragmentedParents: [],
+      thinWrappers: [
+        { file: 'src/views/x/DeadShell.vue', targets: ['src/views/x/Inner.vue'], importers: [], effectiveLines: 10, reason: '纯透传壳组件' }
+      ]
+    },
+    duplicateFunctions: {
+      clusters: [
+        { id: 'D1', kind: 'exact-clone', crossFeature: true, members: [{ file: 'src/views/a/useViewer.ts', name: 'fn1', line: 10, feature: 'a' }, { file: 'src/views/b/useViewer.ts', name: 'fn1', line: 10, feature: 'b' }] },
+        { id: 'D2', kind: 'exact-clone', crossFeature: true, members: [{ file: 'src/views/a/useViewer.ts', name: 'fn2', line: 30, feature: 'a' }, { file: 'src/views/b/useViewer.ts', name: 'fn2', line: 30, feature: 'b' }] },
+        { id: 'D3', kind: 'exact-clone', crossFeature: true, members: [{ file: 'src/views/a/useViewer.ts', name: 'fn3', line: 50, feature: 'a' }, { file: 'src/views/b/useViewer.ts', name: 'fn3', line: 50, feature: 'b' }] }
+      ]
+    }
+  }
+  const plan = buildConvergePlan(mockScan, { maxRisk: 'high', top: 10 })
+  const cloneTasks = plan.tasks.filter((t) => t.kind === 'clone')
+  assert.equal(cloneTasks.length, 1, '同组文件 3 个精确克隆应聚合为 1 条整文件任务')
+  assert.equal(cloneTasks[0].risk, 'medium')
+  assert.match(cloneTasks[0].title, /整文件级重复收敛/)
+  assert.match(cloneTasks[0].steps[1], /src\/composables\//)
+
+  const wrapperTask = plan.tasks.find((t) => t.kind === 'wrapper')
+  assert.match(wrapperTask.steps[0], /当前静态引用方为 0，请先用 `code-audit` 核实/)
 })

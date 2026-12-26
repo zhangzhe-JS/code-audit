@@ -8,35 +8,116 @@
  * 4. Git 共变耦合（宽采集 + 三档分级 + 自适应阈值 + 过滤账单）
  * 5. 多源交叉印证 + A / B / C 证据分级 + AI 语义裁决队列（Top 10）
  */
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { basename, join, posix } from 'node:path'
 import { DEFAULT_CONFIG, isQuarantinedPath } from '../core/config.js'
 import { createSnapshot } from '../collect/snapshot.js'
 import { stripComments } from '../collect/strip-comments.js'
-import { git } from '../history/git.js'
+import { git, resolveCommit } from '../history/git.js'
 import { resolveConvergeConfig } from './config.js'
 import { extractAstImports } from './ast-imports.js'
 import { createFeatureOwner } from './feature-ownership.js'
 import { analyzeCrossFeature } from './cross-feature.js'
 import { analyzeCircularDeps } from './circular-deps.js'
 import { analyzeOverFragmentation } from './over-fragmentation.js'
-import { analyzeDuplicateFunctions } from './duplicate-functions.js'
+import { analyzeDuplicateFunctions, collectFunctionCatalog } from './duplicate-functions.js'
 import { analyzeCochange } from './cochange.js'
 import { loadAuditEvidence } from './audit-evidence.js'
 import { correlateEvidence } from './correlate.js'
 
 const globs = (list) => (list ?? []).map((p) => `:(glob)${p}`)
 const TSCONFIG_CANDIDATES = ['tsconfig.json', 'tsconfig.app.json', 'jsconfig.json']
+export const WORKTREE_REV = 'WORKTREE'
+
+function isWorktreeRev(rev) {
+  return typeof rev === 'string' && rev.trim().toUpperCase() === WORKTREE_REV
+}
+
+/**
+ * 工作区只读快照：直接读取磁盘上已跟踪（含未提交改动）与未跟踪的非忽略源码文件，
+ * 供增量自检与编码 AI 写前/改后实时扫描使用（零改动仓库、零临时目录复制）。
+ */
+function createWorktreeSnapshot(root) {
+  let commit = 'worktree'
+  try {
+    commit = resolveCommit(root, 'HEAD')
+  } catch {
+    // 允许尚无初始提交的新仓库也能做静态扫描
+  }
+  return {
+    commit,
+    isWorktree: true,
+    dir: root,
+    list(pathspecs) {
+      if (pathspecs.length === 0) return []
+      const out = git(root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...pathspecs], { raw: true })
+      const unique = new Set()
+      for (const f of out.split('\0')) {
+        if (!f) continue
+        const full = join(root, f)
+        if (!existsSync(full)) continue
+        try {
+          if (statSync(full).isFile()) unique.add(f)
+        } catch {
+          // 跳过失效软链等不可读项
+        }
+      }
+      return [...unique].sort()
+    },
+    extract() {},
+    readFile(relPath) {
+      return readFileSync(join(root, relPath), 'utf8')
+    },
+    cleanup() {}
+  }
+}
+
+function emptyCochangeResult(convergeConfig) {
+  return {
+    options: {
+      days: convergeConfig.days,
+      maxCommits: convergeConfig.maxCommits,
+      configuredMaxFiles: convergeConfig.maxFilesPerCommit,
+      effectiveMaxFiles: typeof convergeConfig.maxFilesPerCommit === 'number' ? convergeConfig.maxFilesPerCommit : convergeConfig.autoMaxFilesMin,
+      lowActivityAdjusted: false,
+      captureMinCochanges: convergeConfig.captureMinCochanges,
+      captureMinConfidence: convergeConfig.captureMinConfidence,
+      tiers: convergeConfig.tiers
+    },
+    cleaning: {
+      totalRawCommits: 0,
+      filteredNoiseSubject: 0,
+      filteredNoActiveFiles: 0,
+      filteredMegaCommits: 0,
+      analyzedCommits: 0,
+      resolvedRenames: 0
+    },
+    overallSpread: { avgFiles: 0, p50Files: 0, p95Files: 0 },
+    monthlyTrend: [],
+    summary: {
+      pairCount: 0,
+      crossFeaturePairCount: 0,
+      tierCounts: { high: 0, watch: 0, weak: 0 },
+      clusterCount: 0
+    },
+    audit: {
+      megaCommitBoundarySamples: [],
+      noiseSubjectSamples: []
+    },
+    clusters: [],
+    pairs: []
+  }
+}
 
 /** 未显式配置 aliases 时，尝试从 tsconfig / jsconfig 的 compilerOptions.paths 兜底提取单目标路径别名 */
-function inferAliasesFromTsconfig(snap, extractPrefix) {
+function inferAliasesFromTsconfig(snap, readSnapFile) {
   const found = snap.list(TSCONFIG_CANDIDATES)
   if (found.length === 0) return {}
   snap.extract(found)
   const inferred = {}
   for (const file of found) {
     try {
-      const raw = readFileSync(join(snap.dir, extractPrefix, file), 'utf8')
+      const raw = readSnapFile(file)
       const cleaned = stripComments(raw).replace(/,\s*([}\]])/g, '$1')
       const json = JSON.parse(cleaned)
       const baseUrl = typeof json?.compilerOptions?.baseUrl === 'string' ? json.compilerOptions.baseUrl : '.'
@@ -63,18 +144,34 @@ function inferAliasesFromTsconfig(snap, extractPrefix) {
  * @param {string} opts.root     仓库根目录（绝对路径）
  * @param {string} [opts.project] 项目名
  * @param {Readonly<import('../core/config.js').Config>} [opts.config]
- * @param {string} [opts.rev]    目标提交，默认 HEAD
+ * @param {string} [opts.rev]    目标提交，默认 HEAD；传 'WORKTREE' 时直接只读扫描当前工作区（含未提交改动）
  * @param {object} [opts.converge] CLI 级 converge 参数覆盖
  * @param {string|null} [opts.auditDir] 可选：已有 code-audit 产物目录（复用 files/verified/api JSON）
+ * @param {boolean} [opts.skipCochange] 可选：跳过 Git 共变统计（供增量 check 与实时自检提速）
+ * @param {boolean} [opts.includeFunctionCatalog] 可选：附带全仓函数目录（供 MCP 写前查重使用）
  */
-export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HEAD', converge = null, auditDir = null }) {
+export function scanConverge({
+  root,
+  project,
+  config = DEFAULT_CONFIG,
+  rev = 'HEAD',
+  converge = null,
+  auditDir = null,
+  skipCochange = false,
+  includeFunctionCatalog = false,
+  includeActiveFiles = false
+}) {
   const projectName = project || basename(root)
   const convergeConfig = resolveConvergeConfig(config.converge ?? null, converge)
   const byExt = (f) => config.extensions.some((e) => f.endsWith(e))
 
-  // 兼容 Monorepo 子目录运行：git checkout-index 按 Git 顶层路径写入临时目录，需拼上子目录前缀
-  const repoPrefix = git(root, ['rev-parse', '--show-prefix'])
-  const snap = createSnapshot(root, rev)
+  const worktreeMode = isWorktreeRev(rev)
+  // 兼容 Monorepo 子目录运行：git checkout-index 按 Git 顶层路径写入临时目录，需拼上子目录前缀；工作区模式直接按 root 相对路径读取
+  const repoPrefix = worktreeMode ? '' : git(root, ['rev-parse', '--show-prefix'])
+  const snap = worktreeMode ? createWorktreeSnapshot(root) : createSnapshot(root, rev)
+  const readSnapFile = worktreeMode
+    ? (relPath) => snap.readFile(relPath)
+    : (relPath) => readFileSync(join(snap.dir, repoPrefix, relPath), 'utf8')
   try {
     const allSources = snap.list(config.sourceRoots).filter(byExt)
     const testFiles = new Set(snap.list(globs(config.testEntries)))
@@ -99,7 +196,7 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
 
     const effectiveAliases = Object.keys(config.aliases ?? {}).length > 0
       ? config.aliases
-      : inferAliasesFromTsconfig(snap, repoPrefix)
+      : inferAliasesFromTsconfig(snap, readSnapFile)
     const effectiveConfig = effectiveAliases === config.aliases
       ? config
       : { ...config, aliases: effectiveAliases }
@@ -107,11 +204,11 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
     snap.extract([...activeSources, ...declarationPaths])
     const fileContents = activeSources.map((path) => ({
       path,
-      content: readFileSync(join(snap.dir, repoPrefix, path), 'utf8')
+      content: readSnapFile(path)
     }))
     const declarationFiles = declarationPaths.map((path) => ({
       path,
-      content: readFileSync(join(snap.dir, repoPrefix, path), 'utf8')
+      content: readSnapFile(path)
     }))
 
     // 1. AST 静态依赖提取（含全局组件、自动导入、import.meta.glob 与 <script src>，供全维度复用）
@@ -181,14 +278,25 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
       deadFiles: auditEvidence.deadFiles
     })
 
-    // 6. Git 共变耦合
-    const cochangeResult = analyzeCochange({
-      root,
-      rev: snap.commit,
-      activeFiles: activeSources,
-      ownerOf,
-      convergeConfig
-    })
+    // 6. Git 共变耦合（增量检查或实时自检时可通过 skipCochange 跳过以提速）
+    const cochangeResult = skipCochange
+      ? emptyCochangeResult(convergeConfig)
+      : analyzeCochange({
+          root,
+          rev: snap.commit,
+          activeFiles: activeSources,
+          ownerOf,
+          convergeConfig
+        })
+
+    const functionCatalog = includeFunctionCatalog
+      ? collectFunctionCatalog({
+          files: fileContents,
+          ownerOf,
+          parsedPrograms: astImports.engine === 'oxc-parser' ? astImports.parsedPrograms : null,
+          deadFiles: auditEvidence.deadFiles
+        })
+      : undefined
 
     // 7. 多源交叉印证（A / B / C 分级 + 跨维度 Top 10 优先行动队列）
     const evidence = correlateEvidence({
@@ -217,7 +325,8 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
       stage: 'P1-precision',
       project: projectName,
       commit: snap.commit,
-      shortCommit: snap.commit.slice(0, config.shortHashLength ?? 8),
+      shortCommit: worktreeMode ? `${snap.commit.slice(0, config.shortHashLength ?? 8)}+wt` : snap.commit.slice(0, config.shortHashLength ?? 8),
+      worktree: worktreeMode,
       generatedAt: new Date().toISOString(),
       engines: {
         ast: astImports.engine,
@@ -266,7 +375,9 @@ export function scanConverge({ root, project, config = DEFAULT_CONFIG, rev = 'HE
       ignored: {
         total: ignoredCount,
         ...ignoredItems
-      }
+      },
+      ...(functionCatalog ? { functionCatalog } : {}),
+      ...(includeActiveFiles ? { activeFiles: activeSources } : {})
     }
   } finally {
     snap.cleanup()

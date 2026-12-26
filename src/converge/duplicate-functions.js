@@ -329,6 +329,71 @@ function extractFunctionsFromProgram(program, filePath, code, starts, { minLines
  * @param {Map<string, {program: object, code: string, starts: number[]}>|null} [opts.parsedPrograms]
  * @param {Map<string, {confirmedDead: boolean}>|null} [opts.deadFiles]
  */
+/**
+ * 提取项目中的函数目录（供 MCP 写前查重使用：不截断短工具函数，按导出和公共目录优先检索）
+ */
+export function collectFunctionCatalog({
+  files,
+  ownerOf,
+  parsedPrograms = null,
+  deadFiles = null
+}) {
+  const parser = parsedPrograms ? null : tryLoadOxcParser()
+  if (!parsedPrograms && !parser) return []
+
+  const catalog = []
+  for (const { path, content } of files) {
+    if (SKIP_PATH_RE.test(path)) continue
+    if (deadFiles?.get(path)?.confirmedDead) continue
+
+    let program
+    let code
+    let starts
+    const cached = parsedPrograms?.get(path)
+    if (cached) {
+      program = cached.program
+      code = cached.code
+      starts = cached.starts
+    } else if (parser) {
+      const isSfc = SFC_EXTENSIONS.some((e) => path.endsWith(e))
+      code = isSfc ? scriptOnly(content) : content
+      if (!code.trim()) continue
+      const lang = langForFile(path, content)
+      const fakeFilename = isSfc ? `${path}.${lang}` : path
+      try {
+        const parsed = parser.parseSync(fakeFilename, code, { lang })
+        if (!parsed?.program) continue
+        program = parsed.program
+        starts = lineStartsOf(code)
+      } catch {
+        continue
+      }
+    } else {
+      continue
+    }
+
+    const owner = ownerOf(path)
+    const fns = extractFunctionsFromProgram(program, path, code, starts, {
+      minLines: 1,
+      minNodes: 1
+    })
+    for (const fn of fns) {
+      catalog.push({
+        file: fn.file,
+        name: fn.name,
+        line: fn.line,
+        lineCount: fn.lineCount,
+        exported: fn.exported,
+        paramCount: fn.paramCount,
+        scope: owner.scope,
+        feature: owner.feature ?? owner.scope,
+        words: [...fn.nameSet]
+      })
+    }
+  }
+  return catalog
+}
+
 export function analyzeDuplicateFunctions({ files, ownerOf, convergeConfig, parsedPrograms = null, deadFiles = null }) {
   const {
     duplicateMinLines = 6,
