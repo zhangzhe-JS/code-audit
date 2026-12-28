@@ -191,10 +191,12 @@ export async function verifyReport({ data, root, config, log = () => {}, maxRoun
           blackboxBlocked++
         }
       }
-      if (!blackboxDiff.buildOk || blackboxDiff.missingModules.length > 0) {
+      if (!blackboxDiff.buildOk || blackboxDiff.builds === 0 || blackboxDiff.missingModules.length > 0) {
         const reason = !blackboxDiff.buildOk
           ? '模拟移入隔离目录后构建失败'
-          : `模拟移入隔离目录后基线模块缺失 ${blackboxDiff.missingModules.length} 个（${blackboxDiff.missingModules.slice(0, 5).join('、')}）`
+          : blackboxDiff.builds === 0
+            ? `模拟移入隔离目录后未采集到打包器（${config.verify.bundler}）模块记录（builds=0），无法确认是否安全`
+            : `模拟移入隔离目录后基线模块缺失 ${blackboxDiff.missingModules.length} 个（${blackboxDiff.missingModules.slice(0, 5).join('、')}）`
         for (const f of goodFiles) {
           const item = byFile.get(f)
           if (!item || item.status === 'unknown') continue
@@ -304,17 +306,19 @@ export async function runQuarantineBlackboxCheck({ ws, base, config, goodFiles, 
     })
     const buildOk = Boolean(res.build?.ok)
     const after = collectModules(base.bundlerOutDir, workDirsOf(ws.dir))
-    const missingModules = buildOk && after.builds > 0 ? [...base.modules].filter((m) => !after.files.has(m)).sort() : []
-    const leakedDeprecated = buildOk && after.builds > 0
+    const hasBuilds = buildOk && after.builds > 0
+    const missingModules = hasBuilds ? [...base.modules].filter((m) => !after.files.has(m)).sort() : []
+    const leakedDeprecated = hasBuilds
       ? [...after.files].filter((m) => movedToOrigin.has(m) || (isQuarantinedPath(m, config) && !base.modules.has(m))).sort()
       : []
     const leakedOriginals = leakedDeprecated.map((m) => movedToOrigin.get(m)).filter(Boolean)
-    const passed = buildOk && missingModules.length === 0 && leakedDeprecated.length === 0
+    const passed = hasBuilds && missingModules.length === 0 && leakedDeprecated.length === 0
 
     if (passed) {
       log(`  黑盒 Diff 通过：基线 ${base.modules.size} 个模块，模拟隔离后 ${after.files.size} 个模块，无业务模块缺失，无 ${q.dirName} 反扫渗入`)
     } else {
       if (!buildOk) log('  黑盒 Diff 失败：模拟移入隔离目录后构建报错')
+      else if (after.builds === 0) log(`  黑盒 Diff 失败：模拟移入隔离目录后未采集到打包器（${config.verify.bundler}）模块记录（builds=0），为防漏检暂不隔离`)
       if (missingModules.length > 0) log(`  黑盒 Diff 告警：${missingModules.length} 个基线模块消失（${missingModules.slice(0, 5).join('、')}）`)
       if (leakedDeprecated.length > 0) log(`  黑盒 Diff 拦截：${leakedDeprecated.length} 个隔离文件被反扫进构建（${leakedDeprecated.slice(0, 5).join('、')}），已自动改判 unknown 不隔离`)
     }

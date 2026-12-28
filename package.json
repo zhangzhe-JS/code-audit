@@ -27,6 +27,8 @@
     "converge:check": "node bin/code-converge.js check",
     "converge:plan": "node bin/code-converge.js plan",
     "converge:verify": "node bin/code-converge.js verify",
+    "converge:review-pack": "node bin/code-converge.js review-pack",
+    "converge:ai-verify": "node bin/code-converge.js ai-verify",
     "verify": "node bin/code-audit.js verify",
     "quarantine": "node bin/code-audit.js quarantine",
     "restore": "node bin/code-audit.js restore"

@@ -105,4 +105,18 @@ test('runQuarantineBlackboxCheck：通过、拦截 _deprecated 反扫、拦截�
   })
   assert.equal(resMissing.passed, false)
   assert.deepEqual(resMissing.missingModules, ['src/main.js'])
+
+  // 4. 构建成功但打包器记录插件未生效（builds = 0）→ 不能静默通过，必须拦截
+  const resNoBuilds = await runQuarantineBlackboxCheck({
+    ws,
+    base,
+    config,
+    goodFiles: ['src/utils/dead.js'],
+    run: async () => {
+      return { ok: true, exitCode: 0, timedOut: false, durationMs: 5, output: '', signals: '' }
+    },
+    log: () => {}
+  })
+  assert.equal(resNoBuilds.builds, 0)
+  assert.equal(resNoBuilds.passed, false)
 })

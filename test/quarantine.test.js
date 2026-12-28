@@ -413,6 +413,18 @@ test('applyPlan：撤回时没被 git 跟踪的 README 写回原内容，不会�
   assert.equal(repo.run(['status', '--porcelain', '--untracked-files=all']), '?? src/utils/chart/_deprecated/README.md')
 })
 
+test('applyPlan：工作区有未提交改动时直接拒绝执行，防止出错回滚误清开发代码', (t) => {
+  const repo = projectRepo()
+  t.after(() => repo.cleanup())
+  const plan = planFor(repo)
+  repo.write('src/main.js', '// 未提交的新代码\n')
+  assert.throws(
+    () => applyPlan({ root: repo.root, plan, config, movedAt: '2026-11-09' }),
+    /工作区有未提交的改动/
+  )
+  assert.equal(readFileSync(join(repo.root, 'src/main.js'), 'utf8'), '// 未提交的新代码\n')
+})
+
 test('buildPlan：{readme} 占位符按各自隔离目录动态替换，并检测 Sonar / 交付排除 / 局部 .eslintignore 缺口', (t) => {
   const repo = projectRepo()
   t.after(() => repo.cleanup())

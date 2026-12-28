@@ -438,6 +438,12 @@ export function extractAstImports({ files, declarationFiles = [], extensions = [
       const positives = list.filter((g) => !g.resolved.startsWith('!')).map((g) => globToRegExp(g.resolved))
       const negatives = list.filter((g) => g.resolved.startsWith('!')).map((g) => globToRegExp(g.resolved.slice(1)))
       if (positives.length === 0) continue
+      // 纯静态非代码资源（如 import.meta.glob('./svg/*.svg')）不会加载任何源码模块，直接消除动态加载盲区假告警
+      const positiveSpecs = list.filter((g) => !g.resolved.startsWith('!'))
+      if (positiveSpecs.length > 0 && positiveSpecs.every((g) => NON_CODE_ASSET_EXT.test(g.resolved))) {
+        resolvedSites.add(siteKey)
+        continue
+      }
       const matched = targets.filter((t) => t !== from && positives.some((re) => re.test(t)) && !negatives.some((re) => re.test(t)))
       if (matched.length > 0) {
         resolvedSites.add(siteKey)

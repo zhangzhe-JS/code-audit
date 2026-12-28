@@ -14,6 +14,7 @@ import { defaultConvergeOutDir, runWorkspaceConverge } from '../src/converge/wor
 import { checkConverge, formatConvergeCheckMarkdown, shouldFailConvergeCheck } from '../src/converge/check.js'
 import { buildConvergePlan, formatConvergePlanMarkdown } from '../src/converge/plan.js'
 import { verifyConverge, formatConvergeVerifyMarkdown } from '../src/converge/verify.js'
+import { buildReviewPack, formatAiVerifyMarkdown, formatReviewPackMarkdown, redactSnippet, runAiVerify } from '../src/converge/ai-verify.js'
 import { handle } from '../src/mcp/server.js'
 import { runConvergeCli } from '../bin/code-converge.js'
 import { resolveConfig } from '../src/core/config.js'
@@ -1594,6 +1595,155 @@ export default { components: { GenericComp } }
     assert.ok(hoistTask)
     assert.match(hoistTask.title, /app\/utils\//)
     assert.ok(plan.tasks.some((t) => t.kind === 'clone' && t.title.includes('submit')))
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('AI 二次核验双模：review-pack 脱敏窄切片（供反重力/Codex Skill）与 DeepSeek ai-verify 接口核验（防幻觉 ID 过滤）', async () => {
+  assert.equal(
+    redactSnippet(`const apiKey = "sk-1234567890abcdef"; const url = "https://internal.corp.local/api/v1"`),
+    `const apiKey = "<redacted>"; const url = "https://<host>/api/v1"`
+  )
+  assert.equal(
+    redactSnippet(`wss://10.0.1.8:8080/ws redis://user:pwd@192.168.1.5:6379/0 Authorization: Bearer abcdef123456 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.signature12345 host=172.16.0.9`),
+    `wss://<host>/ws redis://<host>/0 Authorization: Bearer <redacted> <redacted-jwt> host=<private-ip>`
+  )
+
+  const repo = mkdtempSync(join(tmpdir(), 'converge-aiverify-'))
+  try {
+    gitIn(repo, ['init'])
+    writeFiles(repo, {
+      'src/features/alpha/sharedHot.js': `const secretToken = 'my-super-secret-value'\nconst endpoint = 'https://prod.gateway.internal/v1'\nexport function hotUtil(v) { return String(v ?? '') + endpoint + secretToken }\n`,
+      'src/features/beta/use1.js': `import { hotUtil } from '@/features/alpha/sharedHot.js'\nimport { missing } from '@/features/alpha/notExist.js'\nexport function formatOrderCard(item) {\n  if (!item) return null\n  const title = String(item.title ?? '').trim()\n  const price = Number(item.price ?? 0)\n  const tax = price * 0.06\n  return { label: hotUtil(title), total: Number((price + tax).toFixed(2)), missing }\n}\n`,
+      'src/features/gamma/use2.js': `import { hotUtil } from '@/features/alpha/sharedHot.js'\nexport function formatInvoiceCard(row) {\n  if (!row) return undefined\n  const title = String(row.name ?? '').trim()\n  const amount = Number(row.amount ?? 0)\n  const tax = amount * 0.13\n  const extra = row.remark ? String(row.remark) : ''\n  return { label: hotUtil(title), total: Number((amount + tax).toFixed(2)), extra }\n}\n`
+    })
+    gitIn(repo, ['add', '.'])
+    gitIn(repo, ['commit', '-m', 'feat: init review-pack fixture'])
+
+    // 工作区制造一点未提交 diff，验证 --with-diff 切口 3
+    writeFiles(repo, {
+      'src/features/gamma/use2.js': `import { hotUtil } from '@/features/alpha/sharedHot.js'\nexport function formatInvoiceCard(row) {\n  if (!row) return null\n  const title = String(row.name ?? '').trim()\n  const amount = Number(row.amount ?? 0)\n  const tax = amount * 0.13\n  const extra = row.remark ? String(row.remark) : ''\n  return { label: hotUtil(title), total: Number((amount + tax).toFixed(2)), extra }\n}\n`
+    })
+
+    const config = resolveConfig({ aliases: { '@': 'src' } })
+    const pack = buildReviewPack({
+      root: repo,
+      project: 'ai-demo',
+      config,
+      rev: 'WORKTREE',
+      maxItems: 8,
+      includeDiff: true,
+      base: 'HEAD'
+    })
+
+    // 包含盲区、疑似双胞胎、跨模块热点、以及重构 Diff 四类窄切口
+    const cats = new Set(pack.items.map((x) => x.category))
+    assert.ok(cats.has('blind-spot'))
+    assert.ok(cats.has('twin-candidate'))
+    assert.ok(cats.has('hot-target-state'))
+    assert.ok(cats.has('diff-equivalence'))
+
+    // 验证源码切片已完成主机名和密钥脱敏
+    const packMd = formatReviewPackMarkdown(pack)
+    assert.ok(!packMd.includes('my-super-secret-value'))
+    assert.ok(!packMd.includes('prod.gateway.internal'))
+    assert.match(packMd, /<redacted>/)
+    assert.match(packMd, /https:\/\/<host>/)
+
+    // 未配置 DEEPSEEK_API_KEY 时报错并提示可直接用反重力/Codex Skill
+    await assert.rejects(
+      () => runAiVerify(pack, { env: {} }),
+      /DEEPSEEK_API_KEY[\s\S]*code-audit-converge Skill/
+    )
+
+    // 模拟 DeepSeek API（含 <think> 推理标签 + ```json 围栏 + 1 条幻觉 ID RV-999）
+    let capturedUrl = ''
+    let capturedAuth = ''
+    const aiRes = await runAiVerify(pack, {
+      env: { DEEPSEEK_API_KEY: 'sk-test-key' },
+      fetchImpl: async (url, init) => {
+        capturedUrl = url
+        capturedAuth = init.headers.Authorization
+        const fakeContent = `<think>先对比两段代码空值返回值与税率常量差异...</think>\n\`\`\`json\n${JSON.stringify({
+          reviews: [
+            {
+              id: 'RV-1',
+              verdict: 'profile_patch',
+              confidence: 'high',
+              conclusion: 'notExist.js 目标文件缺失，需核对路径或清理无效引用',
+              boundaryNotes: 'use1.js 第 2 行引用了不存在的路径',
+              suggestedAction: '修复或移除该 import'
+            },
+            {
+              id: 'RV-2',
+              verdict: 'keep_and_ignore',
+              confidence: 'high',
+              conclusion: '订单税率 6% 与发票税率 13% 及返回字段不同，属不同业务规则，不应强行合并',
+              boundaryNotes: 'use1.js:7 税率 0.06 vs use2.js:6 税率 0.13',
+              suggestedAction: '各自保留领域函数'
+            },
+            {
+              id: 'RV-999',
+              verdict: 'confirm_converge',
+              confidence: 'low',
+              conclusion: '这条是模型幻觉多造的 ID，必须被过滤掉'
+            }
+          ]
+        })}\n\`\`\``
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              choices: [{ message: { content: fakeContent } }],
+              usage: { total_tokens: 612 }
+            }
+          }
+        }
+      }
+    })
+
+    assert.equal(capturedUrl, 'https://api.deepseek.com/v1/chat/completions')
+    assert.equal(capturedAuth, 'Bearer sk-test-key')
+    assert.equal(aiRes.model, 'deepseek-chat')
+    // RV-999 幻觉条目已被严格剔除
+    assert.deepEqual(aiRes.reviews.map((r) => r.id), ['RV-1', 'RV-2'])
+
+    const aiMd = formatAiVerifyMarkdown(aiRes)
+    assert.match(aiMd, /合理分叉\/约定/)
+    assert.match(aiMd, /612/)
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('buildReviewPack：Vue SFC 热点文件优先从 <script> 行起切片，避免被长 <template> 截断丢失 import 与 Store 上下文', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'converge-vue-slice-'))
+  try {
+    gitIn(repo, ['init'])
+    const longTemplate = ['<template>', ...Array.from({ length: 75 }, (_, i) => `  <div class="row-${i}">row ${i}</div>`), '</template>'].join('\n')
+    const vueContent = `${longTemplate}\n<script setup>\nimport { useAlphaStore } from './alphaStore'\nconst store = useAlphaStore()\n</script>\n`
+    writeFiles(repo, {
+      'src/features/alpha/alphaStore.js': 'export function useAlphaStore() { return { id: 1 } }\n',
+      'src/features/alpha/HotPanel.vue': vueContent,
+      'src/features/beta/PageB.js': `import HotPanel from '@/features/alpha/HotPanel.vue'\nexport const b = HotPanel\n`,
+      'src/features/gamma/PageC.js': `import HotPanel from '@/features/alpha/HotPanel.vue'\nexport const c = HotPanel\n`
+    })
+    gitIn(repo, ['add', '.'])
+    gitIn(repo, ['commit', '-m', 'feat: vue hot target'])
+
+    const pack = buildReviewPack({
+      root: repo,
+      project: 'vue-slice',
+      config: resolveConfig({ aliases: { '@': 'src' } }),
+      rev: 'HEAD',
+      maxItems: 8
+    })
+    const hot = pack.items.find((x) => x.category === 'hot-target-state' && x.files.includes('src/features/alpha/HotPanel.vue'))
+    assert.ok(hot)
+    assert.match(hot.snippets[0].code, /import \{ useAlphaStore \} from '\.\/alphaStore'/)
+    assert.ok(hot.snippets[0].range.startsWith('78-'))
   } finally {
     rmSync(repo, { recursive: true, force: true })
   }

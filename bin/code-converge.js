@@ -25,6 +25,7 @@ import { DEFAULT_WORKSPACE_CONFIG, runWorkspaceConverge } from '../src/converge/
 import { checkConverge, formatConvergeCheckMarkdown, shouldFailConvergeCheck } from '../src/converge/check.js'
 import { buildConvergePlan, formatConvergePlanMarkdown, VALID_PLAN_KINDS } from '../src/converge/plan.js'
 import { verifyConverge, formatConvergeVerifyMarkdown } from '../src/converge/verify.js'
+import { buildReviewPack, formatAiVerifyMarkdown, formatReviewPackMarkdown, runAiVerify } from '../src/converge/ai-verify.js'
 
 function printHelp() {
   console.log(`用法：
@@ -35,9 +36,11 @@ function printHelp() {
     code-converge --repo <仓库路径> [--profile <path>] [--project <name>] [--audit-dir <dir>] [--out <dir>] [通用选项]
 
   子命令：
-    code-converge check  --project <项目名> | --repo <路径> --base <rev> [--head <rev|WORKTREE>] [--fail-on risk|warn]
-    code-converge plan   --project <项目名> | --repo <路径> | --in <converge.json> [--kind ...] [--risk low|medium|high] [--top 15]
-    code-converge verify --project <项目名> | --repo <路径> [--base HEAD] [--head WORKTREE] [--build] [--test]
+    code-converge check       --project <项目名> | --repo <路径> --base <rev> [--head <rev|WORKTREE>] [--fail-on risk|warn]
+    code-converge plan        --project <项目名> | --repo <路径> | --in <converge.json> [--kind ...] [--risk low|medium|high] [--top 15]
+    code-converge verify      --project <项目名> | --repo <路径> [--base HEAD] [--head WORKTREE] [--build] [--test]
+    code-converge review-pack --project <项目名> | --repo <路径> [--max-items 8] [--with-diff]  (导出脱敏窄切片包，供反重力/Codex Skill 核验)
+    code-converge ai-verify   --project <项目名> | --repo <路径> [--model deepseek-chat]        (用 DEEPSEEK_API_KEY 自动对疑似项做二次核验)
 
 工作区选项：
   --config <path>          工作区配置文件，默认 ${DEFAULT_WORKSPACE_CONFIG}（与 --repo 互斥）
@@ -364,10 +367,173 @@ async function runVerifySubcommand(argv) {
   return result
 }
 
+function printReviewPackHelp() {
+  console.log(`用法：
+  code-converge review-pack --project <项目名> [--config ${DEFAULT_WORKSPACE_CONFIG}] [选项]
+  code-converge review-pack --repo <仓库路径> [--profile <path>] [选项]
+
+抽取主引擎需要语义辅助的 3 类脱敏窄切片包（盲区 / 疑似双胞胎函数 / 跨模块热点状态 / 可选重构 git diff），
+供本地 Antigravity（反重力）、Codex 等 Agent 按 Skill 规程做二次核验（零 API Key，代码不出本机）。
+
+选项：
+  --project <name>         工作区项目名
+  --config <path>          工作区配置文件，默认 ${DEFAULT_WORKSPACE_CONFIG}
+  --repo <path>            目标仓库本地路径（与 --config 互斥）
+  --profile <path>         项目配置文件（仅 --repo 模式使用）
+  --rev <rev|WORKTREE>     扫描版本，默认 HEAD（查未提交改动传 WORKTREE）
+  --max-items <n>          最多抽取几条待核验切片，默认 8（传 0 配合 --with-diff 仅导出 Diff 挑刺包）
+  --with-diff              附带相对 --base 的脱敏 git diff 切片（用于无单测重构等价性挑刺）
+  --base <rev>             --with-diff 的对比基线，默认 HEAD
+  --out <file>             写入 JSON 切片包（须在目标仓库外）
+  --markdown <file>        写入 Markdown 切片包（不传则打印到终端）
+  -h, --help               显示帮助`)
+}
+
+function printAiVerifyHelp() {
+  console.log(`用法：
+  DEEPSEEK_API_KEY=sk-... code-converge ai-verify --project <项目名> [选项]
+  DEEPSEEK_API_KEY=sk-... code-converge ai-verify --repo <仓库路径> [--profile <path>] [选项]
+
+使用 DeepSeek（或任意 OpenAI Chat Completions 兼容接口）对 review-pack 窄切片做无人值守二次语义核验，
+单独输出辅助附表（绝不修改 converge.json 确定性结果）。
+
+环境变量：
+  DEEPSEEK_API_KEY / CONVERGE_AI_API_KEY   API 密钥（必填）
+  CONVERGE_AI_BASE_URL                     接口根地址，默认 https://api.deepseek.com/v1
+  CONVERGE_AI_MODEL                        模型名称，默认 deepseek-chat
+
+选项：
+  --project <name>         工作区项目名
+  --config <path>          工作区配置文件，默认 ${DEFAULT_WORKSPACE_CONFIG}
+  --repo <path>            目标仓库本地路径（与 --config 互斥）
+  --profile <path>         项目配置文件（仅 --repo 模式使用）
+  --rev <rev|WORKTREE>     扫描版本，默认 HEAD
+  --max-items <n>          最多核验几条候选，默认 8
+  --with-diff              同时核验相对 --base 的重构 git diff 等价性
+  --base <rev>             --with-diff 的对比基线，默认 HEAD
+  --base-url <url>         覆盖 AI 接口地址
+  --model <name>           覆盖模型名称（如 deepseek-chat / deepseek-reasoner）
+  --out <file>             写入核验 JSON（须在目标仓库外）
+  --markdown <file>        写入核验 Markdown（不传则打印到终端）
+  -h, --help               显示帮助`)
+}
+
+async function runReviewPackSubcommand(argv) {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      repo: { type: 'string' },
+      profile: { type: 'string' },
+      project: { type: 'string' },
+      config: { type: 'string' },
+      rev: { type: 'string' },
+      'audit-dir': { type: 'string' },
+      'max-items': { type: 'string' },
+      'with-diff': { type: 'boolean', default: false },
+      base: { type: 'string' },
+      out: { type: 'string' },
+      markdown: { type: 'string' },
+      help: { type: 'boolean', short: 'h' }
+    },
+    allowPositionals: false
+  })
+  if (values.help) {
+    printReviewPackHelp()
+    return null
+  }
+  const maxItems = numOpt(values['max-items'], 'max-items', { min: 0, max: 30, int: true }) ?? 8
+  const { root, projectName, config, auditDir } = await resolveTargetTarget(values)
+  const rev = values.rev || (values['with-diff'] ? WORKTREE_REV : 'HEAD')
+  const pack = buildReviewPack({
+    root,
+    project: projectName,
+    config,
+    rev,
+    auditDir,
+    maxItems,
+    includeDiff: Boolean(values['with-diff']),
+    base: values.base || 'HEAD'
+  })
+  const md = formatReviewPackMarkdown(pack)
+  if (values.out) {
+    const outFile = resolve(values.out)
+    assertOutsideRepo(outFile, root)
+    writeFileSafely(outFile, `${JSON.stringify(pack, null, 2)}\n`)
+  }
+  if (values.markdown) {
+    const mdFile = resolve(values.markdown)
+    assertOutsideRepo(mdFile, root)
+    writeFileSafely(mdFile, md)
+  } else {
+    process.stdout.write(md)
+  }
+  return pack
+}
+
+async function runAiVerifySubcommand(argv) {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      repo: { type: 'string' },
+      profile: { type: 'string' },
+      project: { type: 'string' },
+      config: { type: 'string' },
+      rev: { type: 'string' },
+      'audit-dir': { type: 'string' },
+      'max-items': { type: 'string' },
+      'with-diff': { type: 'boolean', default: false },
+      base: { type: 'string' },
+      'base-url': { type: 'string' },
+      model: { type: 'string' },
+      out: { type: 'string' },
+      markdown: { type: 'string' },
+      help: { type: 'boolean', short: 'h' }
+    },
+    allowPositionals: false
+  })
+  if (values.help) {
+    printAiVerifyHelp()
+    return null
+  }
+  const maxItems = numOpt(values['max-items'], 'max-items', { min: 0, max: 30, int: true }) ?? 8
+  const { root, projectName, config, auditDir } = await resolveTargetTarget(values)
+  const rev = values.rev || (values['with-diff'] ? WORKTREE_REV : 'HEAD')
+  const pack = buildReviewPack({
+    root,
+    project: projectName,
+    config,
+    rev,
+    auditDir,
+    maxItems,
+    includeDiff: Boolean(values['with-diff']),
+    base: values.base || 'HEAD'
+  })
+  const aiResult = await runAiVerify(pack, {
+    baseUrl: values['base-url'],
+    model: values.model
+  })
+  const md = formatAiVerifyMarkdown(aiResult)
+  if (values.out) {
+    const outFile = resolve(values.out)
+    assertOutsideRepo(outFile, root)
+    writeFileSafely(outFile, `${JSON.stringify(aiResult, null, 2)}\n`)
+  }
+  if (values.markdown) {
+    const mdFile = resolve(values.markdown)
+    assertOutsideRepo(mdFile, root)
+    writeFileSafely(mdFile, md)
+  } else {
+    process.stdout.write(md)
+  }
+  return aiResult
+}
+
 export async function runConvergeCli(argv = process.argv.slice(2)) {
   if (argv[0] === 'check') return runCheckSubcommand(argv.slice(1))
   if (argv[0] === 'plan') return runPlanSubcommand(argv.slice(1))
   if (argv[0] === 'verify') return runVerifySubcommand(argv.slice(1))
+  if (argv[0] === 'review-pack') return runReviewPackSubcommand(argv.slice(1))
+  if (argv[0] === 'ai-verify') return runAiVerifySubcommand(argv.slice(1))
 
   const { values } = parseArgs({
     args: argv,

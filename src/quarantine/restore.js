@@ -207,6 +207,8 @@ export function appendRestoredToReadme(existing, moves, restoredAt) {
  */
 export function applyRestorePlan({ root, plan, config = DEFAULT_CONFIG, restoredAt, log = () => {} }) {
   if (plan.moves.length === 0) throw new Error('没有要恢复的文件')
+  const dirty = git(root, ['status', '--porcelain', '--untracked-files=no'])
+  if (dirty) throw new Error(`目标项目的工作区有未提交的改动，为避免回滚误清工作区，请先提交或暂存后再恢复：\n${dirty}`)
   const createdDirs = []
   const originals = new Map()
   const result = { moved: [], rewrites: [], headersStripped: [], readmes: [] }
@@ -233,7 +235,7 @@ export function applyRestorePlan({ root, plan, config = DEFAULT_CONFIG, restored
 
     for (const m of plan.moves) {
       const p = join(root, m.to)
-      const before = readFileSync(p, 'utf8')
+      const before = utf8Text(readFileSync(p), m.to)
       const { content: noHeader, stripped } = stripQuarantineHeader(before)
       const r = rewriteRelativePaths({ content: noHeader, from: m.from, to: m.to, moved, aliases: config.aliases, locate })
       if (stripped) result.headersStripped.push(m.to)
@@ -243,6 +245,7 @@ export function applyRestorePlan({ root, plan, config = DEFAULT_CONFIG, restored
 
     // 3. 更新隔离目录 README.md（登记到「## 已恢复」）
     for (const r of plan.readmes) {
+      assertNoSymlink(root, r.path)
       const readmePath = join(root, r.path)
       if (!existsSync(readmePath)) continue
       const before = readFileSync(readmePath, 'utf8')
@@ -295,6 +298,12 @@ function pruneEmptyDirs(root, dir) {
     rmdirSync(full)
     d = dirname(d)
   }
+}
+
+function utf8Text(buffer, file) {
+  const text = buffer.toString('utf8')
+  if (!buffer.equals(Buffer.from(text, 'utf8'))) throw new Error(`文件不是可逆 UTF-8，不能安全改写恢复内容：${file}`)
+  return text
 }
 
 function assertNoSymlink(root, relPath, { allowMissing = false } = {}) {

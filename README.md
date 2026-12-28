@@ -187,6 +187,10 @@ npm run converge:check -- --project app-a --base origin/master --fail-on risk  #
 # P2 存量受控收敛工作流（生成低风险高收益任务包 → 人工/AI 改造 → 验收旧债消除与构建）
 npm run converge:plan -- --project app-a --risk low --top 10                   # 生成 P2 任务包（支持 --kind cycle,wrapper,hoist,clone,fragment）
 npm run converge:verify -- --project app-a --head WORKTREE [--build] [--test]  # 验收旧债消除、无新增风险并可选跑构建/测试
+
+# AI 二次语义核验外挂（主引擎定真值，AI 仅针对盲区、疑似双胞胎、跨模块热点与重构 Diff 做二次核验）
+npm run converge:review-pack -- --project app-a [--with-diff]                  # 模式 A：导出脱敏窄切片包（供反重力/Codex 通过 .agents/skills/code-audit-converge/SKILL.md 本地零 Key 核验）
+DEEPSEEK_API_KEY=sk-... npm run converge:ai-verify -- --project app-a          # 模式 B：命令行/CI 调 DeepSeek（或 CONVERGE_AI_BASE_URL 兼容接口）生成辅助复核附表
 ```
 
 > **在业务仓给 AI 编码工具接入 MCP（源头少造债 + P2 受控收敛，标准 stdio MCP 协议，任意支持 MCP 的客户端通用）**：

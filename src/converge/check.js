@@ -194,7 +194,7 @@ export function compareConverge({ before, after, changedFiles = null, options = 
         'warn',
         'new-exact-clone',
         keys.slice().sort().join(' | '),
-        `新增 100% 结构一致的重复函数（${c.members.length} 处）：${memberText}；建议复用已有函数或抽至公共工具`,
+        `新增 100% 结构一致的重复函数（${c.members.length} 处，已忽略变量名与字面量差异）：${memberText}；合并前请核对常量/边界条件，建议复用已有函数或抽至公共工具`,
         { members: c.members, crossFeature: c.crossFeature }
       )
     }

@@ -36,6 +36,8 @@ import { makeLocator, rewriteRelativePaths } from './rewrite.js'
  */
 export function applyPlan({ root, plan, config, movedAt, branch, log = () => {} }) {
   if (plan.moves.length === 0) throw new Error('没有要隔离的文件')
+  const dirty = git(root, ['status', '--porcelain', '--untracked-files=no'])
+  if (dirty) throw new Error(`目标项目的工作区有未提交的改动，为避免回滚误清工作区，请先提交或暂存后再隔离：\n${dirty}`)
   const createdFiles = []
   /** 追加前的 README：路径 → 原内容 */
   const originals = new Map()
